@@ -4,12 +4,149 @@ export const REPORT_PORTAL_APP_JS = `(function () {
 
   const { document, window, fetch } = globalThis;
 
+  const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
+
   const state = {
     bundle: null,
     selectedServiceId: "all",
     activeTab: "operations",
     lastDrawerTrigger: null,
+    pagination: {
+      operations: { page: 1, pageSize: 50 },
+      parameters: { page: 1, pageSize: 50 },
+      discrepancies: { page: 1, pageSize: 25 },
+    },
   };
+
+  function resetPaginationPages(tabKey) {
+    if (tabKey && state.pagination[tabKey]) {
+      state.pagination[tabKey].page = 1;
+      return;
+    }
+    state.pagination.operations.page = 1;
+    state.pagination.parameters.page = 1;
+    state.pagination.discrepancies.page = 1;
+  }
+
+  function paginateItems(items, tabKey) {
+    const pager = state.pagination[tabKey];
+    const totalItems = items.length;
+    const pageSize = pager.pageSize;
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    if (pager.page > totalPages) {
+      pager.page = totalPages;
+    }
+    if (pager.page < 1) {
+      pager.page = 1;
+    }
+    const startIdx = (pager.page - 1) * pageSize;
+    const endIdx = Math.min(startIdx + pageSize, totalItems);
+    return {
+      pageItems: items.slice(startIdx, endIdx),
+      page: pager.page,
+      pageSize,
+      totalItems,
+      totalPages,
+      startIdx,
+      endIdx,
+    };
+  }
+
+  function buildPageSequence(current, total) {
+    if (total <= 7) {
+      return Array.from({ length: total }, (_, idx) => idx + 1);
+    }
+    const pages = [1];
+    const windowStart = Math.max(2, current - 1);
+    const windowEnd = Math.min(total - 1, current + 1);
+    if (windowStart > 2) {
+      pages.push("ellipsis");
+    }
+    for (let p = windowStart; p <= windowEnd; p++) {
+      pages.push(p);
+    }
+    if (windowEnd < total - 1) {
+      pages.push("ellipsis");
+    }
+    pages.push(total);
+    return pages;
+  }
+
+  function renderPaginationBar(containerId, tabKey, pageMeta, onChange) {
+    const nav = document.getElementById(containerId);
+    if (!nav) return;
+    if (pageMeta.totalItems === 0) {
+      nav.innerHTML = "";
+      nav.classList.add("hidden");
+      return;
+    }
+
+    nav.classList.remove("hidden");
+    const { page, pageSize, totalItems, totalPages, startIdx, endIdx } = pageMeta;
+    const seq = buildPageSequence(page, totalPages);
+
+    const sizeOptionsHtml = PAGE_SIZE_OPTIONS.map(
+      (size) =>
+        \`<option value="\${size}"\${size === pageSize ? " selected" : ""}>\${size} / page</option>\`,
+    ).join("");
+
+    const pageButtonsHtml = seq
+      .map((entry) => {
+        if (entry === "ellipsis") {
+          return '<span class="page-ellipsis" aria-hidden="true">…</span>';
+        }
+        const isCurrent = entry === page;
+        return \`<button type="button" class="page-btn \${isCurrent ? "active" : ""}" data-page="\${entry}"\${isCurrent ? ' aria-current="page"' : ""}>\${entry}</button>\`;
+      })
+      .join("");
+
+    nav.innerHTML = \`
+      <div class="pagination-info">
+        Showing <strong>\${startIdx + 1}–\${endIdx}</strong> of <strong>\${totalItems}</strong>
+        (Page <strong>\${page}</strong> of <strong>\${totalPages}</strong>)
+      </div>
+      <div class="pagination-controls">
+        <label class="page-size-wrap">
+          <span>Rows</span>
+          <select class="select page-size-select" data-page-size-select="1" aria-label="Rows per page">
+            \${sizeOptionsHtml}
+          </select>
+        </label>
+        <button type="button" class="page-btn" data-page="1" title="First page"\${page <= 1 ? " disabled" : ""}>«</button>
+        <button type="button" class="page-btn" data-page="\${page - 1}" title="Previous page"\${page <= 1 ? " disabled" : ""}>Prev</button>
+        \${pageButtonsHtml}
+        <button type="button" class="page-btn" data-page="\${page + 1}" title="Next page"\${page >= totalPages ? " disabled" : ""}>Next</button>
+        <button type="button" class="page-btn" data-page="\${totalPages}" title="Last page"\${page >= totalPages ? " disabled" : ""}>»</button>
+      </div>
+    \`;
+
+    nav.querySelectorAll("button[data-page]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextPage = Number(btn.getAttribute("data-page"));
+        if (!Number.isFinite(nextPage) || nextPage < 1 || nextPage > totalPages || nextPage === page) {
+          return;
+        }
+        state.pagination[tabKey].page = nextPage;
+        onChange();
+        const tabPanel = document.getElementById(\`tab-\${tabKey}\`);
+        if (tabPanel && typeof tabPanel.scrollIntoView === "function") {
+          tabPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    });
+
+    const sizeSelect = nav.querySelector("[data-page-size-select]");
+    if (sizeSelect) {
+      sizeSelect.addEventListener("change", () => {
+        const nextSize = Number(sizeSelect.value);
+        if (Number.isFinite(nextSize) && nextSize > 0) {
+          state.pagination[tabKey].pageSize = nextSize;
+          state.pagination[tabKey].page = 1;
+          onChange();
+        }
+      });
+    }
+  }
 
   function esc(value) {
     return String(value ?? "")
@@ -226,6 +363,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
           ev.stopPropagation();
           const id = btn.getAttribute("data-select-service");
           state.selectedServiceId = state.selectedServiceId === id ? "all" : id;
+          resetPaginationPages();
           renderAll();
         });
       });
@@ -233,6 +371,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
         card.addEventListener("click", () => {
           const id = card.getAttribute("data-service-id");
           state.selectedServiceId = state.selectedServiceId === id ? "all" : id;
+          resetPaginationPages();
           renderAll();
         });
       });
@@ -301,13 +440,17 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     document.getElementById("opsTabCount").textContent = String(rows.length);
 
     const tbody = document.getElementById("operationsTableBody");
+    const pageMeta = paginateItems(rows, "operations");
+    renderPaginationBar("operationsPagination", "operations", pageMeta, () =>
+      renderOperationsTable(getScopedServices()),
+    );
     if (rows.length === 0) {
       tbody.innerHTML =
         '<tr><td colspan="8" class="muted">No operations match the active filters.</td></tr>';
       return;
     }
 
-    tbody.innerHTML = rows
+    tbody.innerHTML = pageMeta.pageItems
       .map(({ svc, op }) => {
         const lroBadge = op.observedLro?.detected
           ? \`<span class="badge badge-neutral" title="Polled \${Number(op.observedLro.pollCount) || 0}x via \${esc(op.observedLro.pollingHeaderUsed || "wire")}">LRO (\${Number(op.observedLro.pollCount) || 0} polls)</span>\`
@@ -417,13 +560,18 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     }
 
     const tbody = document.getElementById("parametersTableBody");
+    const pageMeta = paginateItems(items, "parameters");
+    renderPaginationBar("parametersPagination", "parameters", pageMeta, () => {
+      const scoped = getScopedServices();
+      renderParametersTable(scoped, computeScopeMetrics(scoped));
+    });
     if (items.length === 0) {
       tbody.innerHTML =
         '<tr><td colspan="8" class="muted">No parameters match the active filters.</td></tr>';
       return;
     }
 
-    tbody.innerHTML = items
+    tbody.innerHTML = pageMeta.pageItems
       .map(
         ({ svc, op, param }) => \`
           <tr class="clickable-row" data-svc="\${esc(svc.serviceId)}" data-op="\${esc(op.operationId)}">
@@ -500,13 +648,17 @@ export const REPORT_PORTAL_APP_JS = `(function () {
 
     document.getElementById("discTabCount").textContent = String(list.length);
     const container = document.getElementById("discrepanciesList");
+    const pageMeta = paginateItems(list, "discrepancies");
+    renderPaginationBar("discrepanciesPagination", "discrepancies", pageMeta, () =>
+      renderDiscrepancies(getScopedServices()),
+    );
     if (list.length === 0) {
       container.innerHTML =
         '<div class="muted">No behavioral discrepancies detected for the selected service/filter scope.</div>';
       return;
     }
 
-    container.innerHTML = list
+    container.innerHTML = pageMeta.pageItems
       .map((d) => {
         const srcUrl = safeHttpsUrl(d.githubSourceUrl);
         const srcHtml = srcUrl
@@ -817,6 +969,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
 
   document.getElementById("selectAllServicesBtn").addEventListener("click", () => {
     state.selectedServiceId = "all";
+    resetPaginationPages();
     renderAll();
   });
 
@@ -836,8 +989,14 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     "discRuleFilter",
     "discSeverityFilter",
   ]) {
-    document.getElementById(id).addEventListener("input", () => renderAll());
-    document.getElementById(id).addEventListener("change", () => renderAll());
+    document.getElementById(id).addEventListener("input", () => {
+      resetPaginationPages();
+      renderAll();
+    });
+    document.getElementById(id).addEventListener("change", () => {
+      resetPaginationPages();
+      renderAll();
+    });
   }
 
   document.getElementById("closeDrawerBtn").addEventListener("click", closeDrawer);

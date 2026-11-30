@@ -1638,11 +1638,22 @@ interface PrivateConns {
     // Vaults_Delete failed LRO -> only 6 of 7 operations positively covered!
     expect(finalReport.report.coverageSummary.testedOperations).toBe(6);
 
-    // Local interactive HTML report bundle is generated with zero leaked secrets and XSS-safe portal-data.js!
+    // Local interactive HTML report bundle is generated with zero leaked secrets, pagination controls, and XSS-safe portal-data.js!
     expect(finalReport.htmlIndexPath).toBeTruthy();
     expect(fs.existsSync(finalReport.htmlIndexPath!)).toBe(true);
-    expect(fs.existsSync(path.join(finalReport.htmlDir!, "assets", "styles.css"))).toBe(true);
-    expect(fs.existsSync(path.join(finalReport.htmlDir!, "assets", "app.js"))).toBe(true);
+    const htmlText = fs.readFileSync(finalReport.htmlIndexPath!, "utf8");
+    expect(htmlText).toContain('id="operationsPagination"');
+    expect(htmlText).toContain('id="parametersPagination"');
+    expect(htmlText).toContain('id="discrepanciesPagination"');
+    const stylesText = fs.readFileSync(
+      path.join(finalReport.htmlDir!, "assets", "styles.css"),
+      "utf8",
+    );
+    expect(stylesText).toContain(".pagination-bar");
+    const appJsText = fs.readFileSync(path.join(finalReport.htmlDir!, "assets", "app.js"), "utf8");
+    expect(appJsText).toContain("renderPaginationBar");
+    expect(appJsText).toContain("paginateItems");
+    expect(appJsText).toContain("resetPaginationPages");
     const portalDataJs = fs.readFileSync(
       path.join(finalReport.htmlDir!, "assets", "portal-data.js"),
       "utf8",
