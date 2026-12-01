@@ -11,13 +11,57 @@ import {
   validateWireExchangeAgainstTypeSpec,
 } from "./typespec-validator.ts";
 import {
+  API_QUALITY_CATEGORIES,
   DISCREPANCY_RULES,
+  type ApiQualityCategory,
   type BehavioralDiscrepancy,
   type ObservedLroBehavior,
   type OperationContract,
   type TypeSpecSchemaIssue,
   type WireHttpExchange,
 } from "./types.ts";
+
+const NOT_PUBLIC_FACING_ERROR_RE =
+  /(?:subscriptionnotregisteredforfeature|featurenotregistered|not registered for feature|for 1p\b|firstpartyservicetag|notonboard|apideprecated|propertyisdeprecated|is currently not supported|is deprecated and no longer supported|no longer supported|resourceisnotsupported)/i;
+
+export function classifyApiQualityCategory(
+  discrepancy: Pick<
+    BehavioralDiscrepancy,
+    "ruleId" | "severity" | "operationId" | "actualWireBehavior" | "evidence"
+  >,
+): ApiQualityCategory {
+  switch (discrepancy.ruleId) {
+    case DISCREPANCY_RULES.SCHEMA_REQUEST_REJECTED: {
+      const errorBodyText =
+        discrepancy.evidence?.errorBody !== undefined
+          ? typeof discrepancy.evidence.errorBody === "string"
+            ? discrepancy.evidence.errorBody
+            : JSON.stringify(discrepancy.evidence.errorBody)
+          : "";
+      const haystack = `${discrepancy.operationId} ${errorBodyText} ${discrepancy.actualWireBehavior}`;
+      if (NOT_PUBLIC_FACING_ERROR_RE.test(haystack)) {
+        return API_QUALITY_CATEGORIES.NOT_PUBLIC_FACING;
+      }
+      return API_QUALITY_CATEGORIES.UNDOCUMENTED_BEHAVIOR;
+    }
+    case DISCREPANCY_RULES.LRO_UNDECLARED:
+    case DISCREPANCY_RULES.LRO_FINAL_STATE_DRIFT:
+    case DISCREPANCY_RULES.STATUS_CODE_DRIFT:
+    case DISCREPANCY_RULES.SCHEMA_RESPONSE_DRIFT:
+    case DISCREPANCY_RULES.PAGEABLE_CONTRACT_DRIFT:
+      return API_QUALITY_CATEGORIES.SPEC_BEHAVIOR_INCONSISTENCY;
+    case DISCREPANCY_RULES.LRO_HEADER_DRIFT:
+      // Blocking LRO-HEADER-DRIFT means the live service returned 202 or non-terminal provisioningState
+      // with zero polling URLs (an automation-breaking API design gap); warning means header mismatch vs. spec.
+      return discrepancy.severity === "blocking"
+        ? API_QUALITY_CATEGORIES.API_DESIGN_GAP
+        : API_QUALITY_CATEGORIES.SPEC_BEHAVIOR_INCONSISTENCY;
+    case DISCREPANCY_RULES.ERROR_ENVELOPE_DRIFT:
+    case DISCREPANCY_RULES.ROUNDTRIP_MUTABILITY_DRIFT:
+    case DISCREPANCY_RULES.PROVISIONING_STATE_DRIFT:
+      return API_QUALITY_CATEGORIES.API_DESIGN_GAP;
+  }
+}
 
 const TERMINAL_PROVISIONING_STATES = new Set(["succeeded", "failed", "canceled", "cancelled"]);
 const FAILED_OR_CANCELED_STATES = new Set(["failed", "canceled", "cancelled"]);
@@ -615,6 +659,7 @@ export function analyzeBehavioralDiscrepancies(
     if (!d.sourceLocation && contract.sourceLocation) {
       d.sourceLocation = contract.sourceLocation;
     }
+    d.category = classifyApiQualityCategory(d);
   }
   return discrepancies;
 }

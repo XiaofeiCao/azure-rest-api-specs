@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { analyzeBehavioralDiscrepancies } from "./analyze-behavior.ts";
+import { analyzeBehavioralDiscrepancies, classifyApiQualityCategory } from "./analyze-behavior.ts";
 import { evaluateExampleOavCompleteness, type XMsExampleDocument } from "./generate-examples.ts";
 import {
   GENERATED_EXAMPLES_DIRNAME,
@@ -9,7 +9,11 @@ import {
   saveLedger,
 } from "./ledger-store.ts";
 import { renderLocalHtmlReportBundle } from "./render-html-report.ts";
-import type { BehavioralDiscrepancy, CoverageLedger } from "./types.ts";
+import {
+  API_QUALITY_CATEGORIES,
+  type BehavioralDiscrepancy,
+  type CoverageLedger,
+} from "./types.ts";
 
 export interface BlackboxSummaryReport {
   generatedAt: string;
@@ -37,6 +41,7 @@ export interface BlackboxSummaryReport {
     warning: number;
     info: number;
     byRule: Record<string, number>;
+    byCategory: Record<string, number>;
   };
   discrepancies: BehavioralDiscrepancy[];
   operations: Array<{
@@ -138,6 +143,7 @@ export async function buildSummaryReport(
       if (!d.sourceLocation && contract?.sourceLocation) {
         d.sourceLocation = contract.sourceLocation;
       }
+      d.category = d.category ?? classifyApiQualityCategory(d);
       const key = `${d.operationId}::${d.ruleId}::${d.summary}`;
       if (!dedupedDiscrepancies.has(key)) {
         dedupedDiscrepancies.set(key, d);
@@ -163,11 +169,21 @@ export async function buildSummaryReport(
   const discrepancies = [...dedupedDiscrepancies.values()];
 
   const byRule: Record<string, number> = {};
+  const byCategory: Record<string, number> = {
+    [API_QUALITY_CATEGORIES.LIVE_BREAKING_CHANGE]: 0,
+    [API_QUALITY_CATEGORIES.UNDOCUMENTED_BEHAVIOR]: 0,
+    [API_QUALITY_CATEGORIES.SPEC_BEHAVIOR_INCONSISTENCY]: 0,
+    [API_QUALITY_CATEGORIES.NOT_PUBLIC_FACING]: 0,
+    [API_QUALITY_CATEGORIES.API_DESIGN_GAP]: 0,
+  };
   let blocking = 0;
   let warning = 0;
   let info = 0;
   for (const d of discrepancies) {
     byRule[d.ruleId] = (byRule[d.ruleId] ?? 0) + 1;
+    const cat = d.category ?? classifyApiQualityCategory(d);
+    d.category = cat;
+    byCategory[cat] = (byCategory[cat] ?? 0) + 1;
     if (d.severity === "blocking") blocking++;
     else if (d.severity === "warning") warning++;
     else info++;
@@ -256,6 +272,7 @@ export async function buildSummaryReport(
       warning,
       info,
       byRule,
+      byCategory,
     },
     discrepancies,
     operations: orderedEntries.map((e) => ({
@@ -343,6 +360,15 @@ function renderMarkdownReport(report: BlackboxSummaryReport): string {
     );
     lines.push("");
   } else {
+    lines.push("### Discrepancies by API Quality Category");
+    lines.push("");
+    lines.push("| API Quality Category | Count |");
+    lines.push("| --- | --- |");
+    for (const [catName, count] of Object.entries(report.discrepancySummary.byCategory)) {
+      lines.push(`| ${catName} | ${count} |`);
+    }
+    lines.push("");
+
     for (const d of report.discrepancies) {
       const badge =
         d.severity === "blocking"
@@ -351,10 +377,12 @@ function renderMarkdownReport(report: BlackboxSummaryReport): string {
             ? "[WARNING]"
             : "[INFO]";
       const locLabel = formatSourceLoc(report.typespecProjectDir, d.sourceLocation);
+      const category = d.category ?? classifyApiQualityCategory(d);
       lines.push(
         `### ${badge} \`${d.ruleId}\` — \`${d.operationId}\`${locLabel ? ` (\`${locLabel}\`)` : ""}`,
       );
       lines.push("");
+      lines.push(`- **Category**: ${category}`);
       lines.push(`- **Summary**: ${d.summary}`);
       lines.push(`- **TypeSpec Expectation**: ${d.specExpectation}`);
       lines.push(`- **Actual Live Behavior**: ${d.actualWireBehavior}`);

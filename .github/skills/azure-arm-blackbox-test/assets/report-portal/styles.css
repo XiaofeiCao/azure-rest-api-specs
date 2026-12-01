@@ -551,6 +551,60 @@ a:hover {
   color: #334155;
 }
 
+.badge-category {
+  background: var(--purple-bg);
+  color: var(--purple);
+}
+
+.disc-category-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  background: #fcfdff;
+}
+
+.cat-card {
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.cat-card:hover {
+  border-color: var(--primary);
+}
+
+.cat-card.active {
+  border-color: var(--purple);
+  background: var(--purple-bg);
+}
+
+.cat-card-count {
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--text);
+  margin-top: 2px;
+}
+
+.cat-card-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 1.3;
+}
+
+.cat-card.active .cat-card-label,
+.cat-card.active .cat-card-count {
+  color: var(--purple);
+}
+
 .param-bar-cell {
   min-width: 140px;
 }

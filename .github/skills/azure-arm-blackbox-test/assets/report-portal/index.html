@@ -107,6 +107,9 @@
             </div>
 
             <div class="filters hidden" id="discrepanciesFilters">
+              <select id="discCategoryFilter" class="select">
+                <option value="all">All API Quality Categories</option>
+              </select>
               <select id="discRuleFilter" class="select">
                 <option value="all">All Rules</option>
               </select>
@@ -174,6 +177,7 @@
 
           <!-- Tab Panel 3: Discrepancies -->
           <div id="tab-discrepancies" class="tab-panel hidden">
+            <div class="disc-category-strip" id="discCategoryCards"></div>
             <div id="discrepanciesList" class="disc-list"></div>
             <nav
               id="discrepanciesPagination"

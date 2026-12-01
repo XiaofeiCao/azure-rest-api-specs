@@ -21,6 +21,7 @@ import {
   type MetadataInfo,
   type Visibility as VisibilityType,
 } from "@typespec/http";
+import { classifyApiQualityCategory } from "./analyze-behavior.ts";
 import {
   findHeaderCaseInsensitive,
   safeDecodeUriSegment,
@@ -37,7 +38,7 @@ import {
   type SanitizeContext,
 } from "./sanitize-example.ts";
 import { loadProjectedTypeSpecService } from "./typespec-loader.ts";
-import type { CoverageLedger, OperationContract } from "./types.ts";
+import type { ApiQualityCategory, CoverageLedger, OperationContract } from "./types.ts";
 
 export const LOCAL_HTML_REPORT_DIRNAME = "report-html";
 
@@ -112,6 +113,7 @@ export interface PortalDiscrepancyEntry {
   providerNamespace: string;
   apiVersion: string;
   ruleId: string;
+  category: ApiQualityCategory;
   severity: "blocking" | "warning" | "info";
   operationId: string;
   sourceLabel?: string;
@@ -946,6 +948,7 @@ async function aggregateServiceRunForHtml(
       providerNamespace: ledger.providerNamespace,
       apiVersion: ledger.apiVersion,
       ruleId: d.ruleId,
+      category: d.category ?? classifyApiQualityCategory(d),
       severity: d.severity,
       operationId: d.operationId,
       sourceLabel: sourceInfo.sourceLabel,

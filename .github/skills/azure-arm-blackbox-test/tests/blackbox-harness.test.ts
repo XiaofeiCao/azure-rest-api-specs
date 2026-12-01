@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   analyzeBehavioralDiscrepancies,
+  classifyApiQualityCategory,
   runTypeSpecLiveValidation,
 } from "../scripts/analyze-behavior.ts";
 import {
@@ -36,6 +37,7 @@ import { discoverSpecInventory, partitionLedgerIntoShards } from "../scripts/pla
 import { buildSummaryReport } from "../scripts/render-report.ts";
 import { sanitizePayload } from "../scripts/sanitize-example.ts";
 import {
+  API_QUALITY_CATEGORIES,
   DISCREPANCY_RULES,
   type CoverageLedger,
   type OperationContract,
@@ -1645,15 +1647,80 @@ interface PrivateConns {
     expect(htmlText).toContain('id="operationsPagination"');
     expect(htmlText).toContain('id="parametersPagination"');
     expect(htmlText).toContain('id="discrepanciesPagination"');
+    expect(htmlText).toContain('id="discCategoryFilter"');
+    expect(htmlText).toContain('id="discCategoryCards"');
     const stylesText = fs.readFileSync(
       path.join(finalReport.htmlDir!, "assets", "styles.css"),
       "utf8",
     );
     expect(stylesText).toContain(".pagination-bar");
+    expect(stylesText).toContain(".disc-category-strip");
     const appJsText = fs.readFileSync(path.join(finalReport.htmlDir!, "assets", "app.js"), "utf8");
     expect(appJsText).toContain("renderPaginationBar");
     expect(appJsText).toContain("paginateItems");
     expect(appJsText).toContain("resetPaginationPages");
+    expect(appJsText).toContain("API_QUALITY_CATEGORY_ORDER");
+
+    // Verify API Quality Category classification & byCategory breakdown across all doc categories!
+    expect(finalReport.report.discrepancySummary.byCategory).toBeDefined();
+    expect(
+      Object.values(finalReport.report.discrepancySummary.byCategory).reduce((a, b) => a + b, 0),
+    ).toBe(finalReport.report.discrepancySummary.total);
+    expect(mdText).toContain("### Discrepancies by API Quality Category");
+    expect(
+      classifyApiQualityCategory({
+        ruleId: DISCREPANCY_RULES.LRO_UNDECLARED,
+        severity: "blocking",
+        operationId: "Op_A",
+        actualWireBehavior: "HTTP 202",
+        evidence: {},
+      }),
+    ).toBe(API_QUALITY_CATEGORIES.SPEC_BEHAVIOR_INCONSISTENCY);
+    expect(
+      classifyApiQualityCategory({
+        ruleId: DISCREPANCY_RULES.LRO_HEADER_DRIFT,
+        severity: "blocking",
+        operationId: "Op_B",
+        actualWireBehavior: "HTTP 200 Updating without polling URL",
+        evidence: {},
+      }),
+    ).toBe(API_QUALITY_CATEGORIES.API_DESIGN_GAP);
+    expect(
+      classifyApiQualityCategory({
+        ruleId: DISCREPANCY_RULES.LRO_HEADER_DRIFT,
+        severity: "warning",
+        operationId: "Op_C",
+        actualWireBehavior: "Live azure-asyncoperation undeclared",
+        evidence: {},
+      }),
+    ).toBe(API_QUALITY_CATEGORIES.SPEC_BEHAVIOR_INCONSISTENCY);
+    expect(
+      classifyApiQualityCategory({
+        ruleId: DISCREPANCY_RULES.ERROR_ENVELOPE_DRIFT,
+        severity: "blocking",
+        operationId: "Op_D",
+        actualWireBehavior: "HTTP 400 non-OData",
+        evidence: {},
+      }),
+    ).toBe(API_QUALITY_CATEGORIES.API_DESIGN_GAP);
+    expect(
+      classifyApiQualityCategory({
+        ruleId: DISCREPANCY_RULES.SCHEMA_REQUEST_REJECTED,
+        severity: "warning",
+        operationId: "ServiceGateways_CreateOrUpdate",
+        actualWireBehavior: "SubscriptionNotRegisteredForFeature",
+        evidence: { errorBody: { error: { code: "SubscriptionNotRegisteredForFeature" } } },
+      }),
+    ).toBe(API_QUALITY_CATEGORIES.NOT_PUBLIC_FACING);
+    expect(
+      classifyApiQualityCategory({
+        ruleId: DISCREPANCY_RULES.SCHEMA_REQUEST_REJECTED,
+        severity: "warning",
+        operationId: "DdosCustomPolicies_CreateOrUpdate",
+        actualWireBehavior: "DdosCustomPolicyNoPropertiesSet",
+        evidence: { errorBody: { error: { code: "DdosCustomPolicyNoPropertiesSet" } } },
+      }),
+    ).toBe(API_QUALITY_CATEGORIES.UNDOCUMENTED_BEHAVIOR);
     const portalDataJs = fs.readFileSync(
       path.join(finalReport.htmlDir!, "assets", "portal-data.js"),
       "utf8",

@@ -6,6 +6,14 @@ export const REPORT_PORTAL_APP_JS = `(function () {
 
   const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 
+  const API_QUALITY_CATEGORY_ORDER = [
+    "Breaking Change in Live API",
+    "Undocumented API Behaviors",
+    "Inconsistency Between API Behavior and API Spec",
+    "Published API or API Spec Is Not Public Facing",
+    "Gaps in API Design",
+  ];
+
   const state = {
     bundle: null,
     selectedServiceId: "all",
@@ -614,6 +622,25 @@ export const REPORT_PORTAL_APP_JS = `(function () {
   }
 
   function populateDiscrepancyRuleOptions(services) {
+    const catSelect = document.getElementById("discCategoryFilter");
+    if (catSelect) {
+      const prevCat = catSelect.value;
+      const presentCats = new Set(API_QUALITY_CATEGORY_ORDER);
+      for (const s of services) {
+        for (const d of s.discrepancies) {
+          if (d.category) presentCats.add(d.category);
+        }
+      }
+      catSelect.innerHTML =
+        '<option value="all">All API Quality Categories</option>' +
+        [...presentCats]
+          .map((c) => \`<option value="\${esc(c)}">\${esc(c)}</option>\`)
+          .join("");
+      if ([...presentCats].includes(prevCat)) {
+        catSelect.value = prevCat;
+      }
+    }
+
     const select = document.getElementById("discRuleFilter");
     const prev = select.value;
     const rules = new Set();
@@ -634,16 +661,60 @@ export const REPORT_PORTAL_APP_JS = `(function () {
   }
 
   function renderDiscrepancies(services) {
+    const catSelect = document.getElementById("discCategoryFilter");
+    const categoryFilter = catSelect ? catSelect.value : "all";
     const ruleFilter = document.getElementById("discRuleFilter").value;
     const sevFilter = document.getElementById("discSeverityFilter").value;
+
+    const catCounts = {};
+    for (const c of API_QUALITY_CATEGORY_ORDER) {
+      catCounts[c] = 0;
+    }
 
     const list = [];
     for (const s of services) {
       for (const d of s.discrepancies) {
+        const cat = d.category || "Inconsistency Between API Behavior and API Spec";
+        if (ruleFilter === "all" || d.ruleId === ruleFilter) {
+          if (sevFilter === "all" || d.severity === sevFilter) {
+            catCounts[cat] = (catCounts[cat] || 0) + 1;
+          }
+        }
+        if (categoryFilter !== "all" && cat !== categoryFilter) continue;
         if (ruleFilter !== "all" && d.ruleId !== ruleFilter) continue;
         if (sevFilter !== "all" && d.severity !== sevFilter) continue;
         list.push(d);
       }
+    }
+
+    const catCardsEl = document.getElementById("discCategoryCards");
+    if (catCardsEl) {
+      catCardsEl.innerHTML = Object.entries(catCounts)
+        .map(([catName, count]) => {
+          const isActive = categoryFilter === catName;
+          return \`
+            <button
+              type="button"
+              class="cat-card \${isActive ? "active" : ""}"
+              data-disc-cat="\${esc(catName)}"
+              aria-pressed="\${isActive ? "true" : "false"}"
+            >
+              <div class="cat-card-label">\${esc(catName)}</div>
+              <div class="cat-card-count">\${Number(count) || 0}</div>
+            </button>
+          \`;
+        })
+        .join("");
+      catCardsEl.querySelectorAll("[data-disc-cat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const clicked = btn.getAttribute("data-disc-cat");
+          if (catSelect) {
+            catSelect.value = catSelect.value === clicked ? "all" : clicked;
+          }
+          resetPaginationPages("discrepancies");
+          renderDiscrepancies(getScopedServices());
+        });
+      });
     }
 
     document.getElementById("discTabCount").textContent = String(list.length);
@@ -666,11 +737,15 @@ export const REPORT_PORTAL_APP_JS = `(function () {
           : d.sourceLabel
             ? \`<code>\${esc(d.sourceLabel)}</code>\`
             : "";
+        const catBadge = d.category
+          ? \`<span class="badge badge-category">\${esc(d.category)}</span>\`
+          : "";
         return \`
           <article class="disc-card \${esc(d.severity)}">
             <div class="disc-header">
               <div>
                 <span class="badge badge-\${esc(d.severity)}">\${esc(String(d.severity).toUpperCase())}</span>
+                \${catBadge}
                 <strong><code>\${esc(d.ruleId)}</code></strong> —
                 <code>\${esc(d.operationId)}</code>
                 \${srcHtml ? \`(\${srcHtml})\` : ""}
@@ -801,6 +876,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
             .map(
               (d) => \`
               <div class="disc-card \${esc(d.severity)}" style="margin-bottom:10px">
+                \${d.category ? \`<span class="badge badge-category">\${esc(d.category)}</span> \` : ""}
                 <strong><code>\${esc(d.ruleId)}</code></strong>: \${esc(d.summary)}
                 <div class="muted" style="margin-top:4px">Live: \${esc(d.actualWireBehavior)}</div>
               </div>
@@ -986,6 +1062,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     "opMethodFilter",
     "paramLocationFilter",
     "paramStateFilter",
+    "discCategoryFilter",
     "discRuleFilter",
     "discSeverityFilter",
   ]) {

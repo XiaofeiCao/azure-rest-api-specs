@@ -292,10 +292,22 @@ export const DISCREPANCY_RULES = {
 
 export type DiscrepancyRuleId = (typeof DISCREPANCY_RULES)[keyof typeof DISCREPANCY_RULES];
 
+export const API_QUALITY_CATEGORIES = {
+  LIVE_BREAKING_CHANGE: "Breaking Change in Live API",
+  UNDOCUMENTED_BEHAVIOR: "Undocumented API Behaviors",
+  SPEC_BEHAVIOR_INCONSISTENCY: "Inconsistency Between API Behavior and API Spec",
+  NOT_PUBLIC_FACING: "Published API or API Spec Is Not Public Facing",
+  API_DESIGN_GAP: "Gaps in API Design",
+} as const;
+
+export type ApiQualityCategory =
+  (typeof API_QUALITY_CATEGORIES)[keyof typeof API_QUALITY_CATEGORIES];
+
 export type DiscrepancySeverity = "blocking" | "warning" | "info";
 
 export interface BehavioralDiscrepancy {
   ruleId: DiscrepancyRuleId;
+  category?: ApiQualityCategory;
   severity: DiscrepancySeverity;
   operationId: string;
   sourceLocation?: TypeSpecSourceLocation;
