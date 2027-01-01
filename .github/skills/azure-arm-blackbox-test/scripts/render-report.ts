@@ -1,6 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { analyzeBehavioralDiscrepancies, classifyApiQualityCategory } from "./analyze-behavior.ts";
+import {
+  analyzeBehavioralDiscrepancies,
+  classifyApiQualityCategory,
+  reconcileSavedRoundTrip,
+} from "./analyze-behavior.ts";
 import { evaluateExampleOavCompleteness, type XMsExampleDocument } from "./generate-examples.ts";
 import {
   GENERATED_EXAMPLES_DIRNAME,
@@ -9,6 +13,12 @@ import {
   saveLedger,
 } from "./ledger-store.ts";
 import { renderLocalHtmlReportBundle } from "./render-html-report.ts";
+import type { resolveScenarioWorkflows } from "./scenario-workflows.ts";
+import {
+  buildOperationSanitizeContext,
+  sanitizePayload,
+  sanitizeStringValue,
+} from "./sanitize-example.ts";
 import {
   API_QUALITY_CATEGORIES,
   DISCREPANCY_RULES,
@@ -265,9 +275,12 @@ function readBoundedTypeSpecSnippet(
 }
 
 export interface BuildSummaryReportOptions {
+  reportOutputDir?: string;
+  examplesDir?: string;
   emitHtml?: boolean;
   extraWorkDirs?: string[];
   htmlOutputDir?: string;
+  scenarios?: ReturnType<typeof resolveScenarioWorkflows>;
 }
 
 export async function buildSummaryReport(
@@ -337,9 +350,11 @@ export async function buildSummaryReport(
       contract && trace.exchanges[0]
         ? [
             ...recomputed,
-            ...trace.discrepancies.filter(
-              (d) => d.ruleId === DISCREPANCY_RULES.ROUNDTRIP_MUTABILITY_DRIFT,
-            ),
+            ...(contract.method === "GET"
+              ? trace.discrepancies
+                  .filter((d) => d.ruleId === DISCREPANCY_RULES.ROUNDTRIP_MUTABILITY_DRIFT)
+                  .flatMap((d) => reconcileSavedRoundTrip(d, contract))
+              : []),
           ]
         : trace.discrepancies;
     for (const d of traceDiscrepanciesForReport) {
@@ -444,7 +459,11 @@ export async function buildSummaryReport(
   const coveragePercent =
     totalOperations === 0 ? 100 : Number(((testedOperations / totalOperations) * 100).toFixed(1));
 
-  const examplesDir = path.join(workDir, GENERATED_EXAMPLES_DIRNAME, ledger.apiVersion);
+  const reportDir = options?.reportOutputDir ?? workDir;
+  const examplesDir =
+    options?.examplesDir ?? path.join(workDir, GENERATED_EXAMPLES_DIRNAME, ledger.apiVersion);
+  const exampleReference = (file: string) =>
+    options?.examplesDir ? path.relative(reportDir, file) : file;
   const generatedExampleFiles = fs.existsSync(examplesDir)
     ? fs
         .readdirSync(examplesDir)
@@ -466,7 +485,7 @@ export async function buildSummaryReport(
         oavCompleteCount++;
       } else {
         incompleteExamples.push({
-          file: exFile,
+          file: exampleReference(exFile),
           operationId: opId,
           observedStatusCodes: oavCheck.observedStatusCodes,
           missingDeclaredStatusCodes: oavCheck.missingDeclaredStatusCodes,
@@ -475,7 +494,7 @@ export async function buildSummaryReport(
       }
     } catch (err) {
       incompleteExamples.push({
-        file: exFile,
+        file: exampleReference(exFile),
         operationId: path.basename(exFile, ".json"),
         observedStatusCodes: [],
         missingDeclaredStatusCodes: [],
@@ -512,7 +531,22 @@ export async function buildSummaryReport(
       byRule,
       byCategory,
     },
-    discrepancies,
+    discrepancies: options?.reportOutputDir
+      ? discrepancies.map((item) => {
+          const ctx = buildOperationSanitizeContext(ledger, ledger.operations[item.operationId]);
+          const evidence = sanitizePayload(item.evidence, ctx);
+          if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+            throw new Error(`Invalid discrepancy evidence for ${item.operationId}`);
+          }
+          return {
+            ...item,
+            summary: sanitizeStringValue(item.summary, ctx),
+            specExpectation: sanitizeStringValue(item.specExpectation, ctx),
+            actualWireBehavior: sanitizeStringValue(item.actualWireBehavior, ctx),
+            evidence: Object.fromEntries(Object.entries(evidence)),
+          };
+        })
+      : discrepancies,
     operations: orderedEntries.map((e) => ({
       operationId: e.operationId,
       method: e.method,
@@ -526,7 +560,7 @@ export async function buildSummaryReport(
       generatedExamplesCount: e.generatedExamples.length,
       blockerReason: e.blockerReason,
     })),
-    generatedExampleFiles,
+    generatedExampleFiles: generatedExampleFiles.map(exampleReference),
     exampleSummary: {
       totalGenerated: generatedExampleFiles.length,
       oavComplete: oavCompleteCount,
@@ -535,19 +569,20 @@ export async function buildSummaryReport(
     },
   };
 
-  const jsonPath = path.join(workDir, "blackbox-report.json");
-  const markdownPath = path.join(workDir, "blackbox-report.md");
+  const jsonPath = path.join(reportDir, "blackbox-report.json");
+  const markdownPath = path.join(reportDir, "blackbox-report.md");
   fs.writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   fs.writeFileSync(markdownPath, renderMarkdownReport(report), "utf8");
 
   let htmlDir: string | undefined;
   let htmlIndexPath: string | undefined;
   if (options?.emitHtml !== false) {
-    const htmlBundle = await renderLocalHtmlReportBundle({
+    const htmlBundle = renderLocalHtmlReportBundle({
       workDir,
       precomputedPrimaryReport: report,
       extraWorkDirs: options?.extraWorkDirs,
       outputDir: options?.htmlOutputDir,
+      scenarios: options?.scenarios,
     });
     htmlDir = htmlBundle.htmlDir;
     htmlIndexPath = htmlBundle.htmlIndexPath;
@@ -578,7 +613,7 @@ function renderMarkdownReport(report: BlackboxSummaryReport): string {
     `  - Passed cleanly: ${report.coverageSummary.passedClean} | Passed with spec mismatch: ${report.coverageSummary.passedWithMismatch} | Service error: ${report.coverageSummary.failedServiceError} | Blocked: ${report.coverageSummary.blocked} | Untested: ${report.coverageSummary.pending}`,
   );
   lines.push(
-    `- **Behavioral Discrepancies**: **${report.discrepancySummary.total}** (Blocking: ${report.discrepancySummary.blocking}, Warning: ${report.discrepancySummary.warning}, Info: ${report.discrepancySummary.info})`,
+    `- **Behavioral Discrepancies**: **${report.discrepancySummary.total}** (Error: ${report.discrepancySummary.blocking}, Warning: ${report.discrepancySummary.warning}, Info: ${report.discrepancySummary.info})`,
   );
   lines.push(
     `- **Generated Sanitized Examples**: **${report.exampleSummary.totalGenerated}** (**${report.exampleSummary.oavComplete}** OAV-complete for \`--write-to-spec\`, **${report.exampleSummary.wireSubsetIncomplete}** wire-subset partial 2xx)`,
@@ -609,11 +644,7 @@ function renderMarkdownReport(report: BlackboxSummaryReport): string {
 
     for (const d of report.discrepancies) {
       const badge =
-        d.severity === "blocking"
-          ? "[BLOCKING]"
-          : d.severity === "warning"
-            ? "[WARNING]"
-            : "[INFO]";
+        d.severity === "blocking" ? "[ERROR]" : d.severity === "warning" ? "[WARNING]" : "[INFO]";
       const locLabel = formatSourceLoc(report.typespecProjectDir, d.sourceLocation);
       const category = d.category ?? classifyApiQualityCategory(d);
       const roleLabels: Record<TypeSpecSourceReference["role"], string> = {

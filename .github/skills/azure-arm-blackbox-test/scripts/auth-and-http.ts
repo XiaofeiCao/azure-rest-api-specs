@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { reportProgress, waitWithProgress } from "./run-monitor.ts";
 import type { ExchangeStep, OwnedTargetResource, WireHttpExchange } from "./types.ts";
 
 export const DISPOSABLE_RG_PREFIX = "rg-arm-blackbox-";
@@ -231,6 +232,7 @@ export function getActiveAzSubscriptionId(): string {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       shell: process.platform === "win32",
+      timeout: 60_000,
     },
   ).trim();
   if (!output) {
@@ -239,6 +241,22 @@ export function getActiveAzSubscriptionId(): string {
     );
   }
   return output;
+}
+
+export class ArmAuthError extends Error {}
+export class ArmTransportError extends Error {}
+export class ArmWriteUncertainError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(
+      `${message} The write outcome is unknown; verify run-owned resource state before retrying or cleaning up.`,
+      { cause },
+    );
+    reportProgress({ phase: "write-uncertain" });
+  }
+}
+
+export function isReadOnlyArmMethod(method: string): boolean {
+  return /^(GET|HEAD)$/i.test(method);
 }
 
 export function getArmBearerToken(options?: TokenProviderOptions): string {
@@ -262,19 +280,33 @@ export function getArmBearerToken(options?: TokenProviderOptions): string {
     args.push("--subscription", options.subscriptionId);
   }
 
-  const raw = execFileSync(resolveAzExecutable(), args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    shell: process.platform === "win32",
-  });
-  const parsed = JSON.parse(raw) as {
+  reportProgress({ phase: "auth" });
+  let parsed: {
     accessToken?: string;
     expires_on?: number | string;
     expiresOn?: string;
   };
-  if (!parsed.accessToken) {
-    throw new Error(`Azure CLI did not return an accessToken for ${tokenResource}.`);
+  try {
+    const raw = execFileSync(resolveAzExecutable(), args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: process.platform === "win32",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch (error) {
+    const timedOut = error instanceof Error && "code" in error && error.code === "ETIMEDOUT";
+    throw new ArmAuthError(
+      timedOut
+        ? "Azure CLI token lookup timed out after 60 seconds."
+        : "Azure CLI token lookup failed; verify the active login and subscription.",
+    );
   }
+  if (!parsed.accessToken) {
+    throw new ArmAuthError("Azure CLI did not return an access token.");
+  }
+  reportProgress({ phase: "auth-complete" });
 
   const expiresAtMs =
     parsed.expires_on !== undefined
@@ -388,7 +420,9 @@ export function parseRetryAfterMs(headers: Record<string, string>, fallbackMs: n
   }
   const seconds = Number(raw);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return seconds === 0 ? Math.min(fallbackMs, 250) : Math.round(seconds * 1000);
+    if (seconds === 0) return Math.min(fallbackMs, 250);
+    const ms = Math.round(seconds * 1000);
+    return Number.isSafeInteger(ms) ? ms : fallbackMs;
   }
   const parsedDateMs = Date.parse(raw);
   if (Number.isFinite(parsedDateMs)) {
@@ -740,23 +774,43 @@ export async function sendRawHttpExchange(
     normalizedRequestHeaders[key.toLowerCase()] = val;
   });
 
+  const method = options.method.toUpperCase();
+  const attempts = isReadOnlyArmMethod(method) ? 2 : 1;
   const startedAt = new Date();
   const startPerf = performance.now();
-  const response = await fetch(options.url, {
-    method: options.method.toUpperCase(),
-    headers: normalizedRequestHeaders,
-    body: serializedBody,
-    redirect: "manual",
-    signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
-  });
+  const { response, rawText } = await (async () => {
+    for (let attempt = 1; ; attempt++) {
+      reportProgress({ phase: "request", method, step: options.step, attempt });
+      const signal = AbortSignal.timeout(options.timeoutMs ?? 60_000);
+      try {
+        const response = await fetch(options.url, {
+          method,
+          headers: normalizedRequestHeaders,
+          body: serializedBody,
+          redirect: "manual",
+          signal,
+        });
+        reportProgress({ phase: "response-headers", status: response.status });
+        return { response, rawText: await response.text() };
+      } catch {
+        if (attempt >= attempts) {
+          const reason = `${method} ${options.step}: ${signal.aborted ? "HTTP deadline exceeded" : "HTTP transport failed"}.`;
+          throw isReadOnlyArmMethod(method)
+            ? new ArmTransportError(reason)
+            : new ArmWriteUncertainError(reason);
+        }
+        await waitWithProgress(1000);
+      }
+    }
+  })();
   const durationMs = Math.round(performance.now() - startPerf);
+  reportProgress({ phase: "response", status: response.status, durationMs });
 
   const responseHeaders: Record<string, string> = {};
   response.headers.forEach((val, key) => {
     responseHeaders[key.toLowerCase()] = val;
   });
 
-  const rawText = await response.text();
   const contentType = (responseHeaders["content-type"] ?? "").toLowerCase();
   const isPlainTextMediaType = /^text\/plain\b/.test(contentType);
   let parsedBody: unknown;

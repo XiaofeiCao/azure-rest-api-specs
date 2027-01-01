@@ -2,10 +2,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeBehavioralDiscrepancies,
   classifyApiQualityCategory,
+  reconcileSavedRoundTrip,
   runTypeSpecLiveValidation,
 } from "../scripts/analyze-behavior.ts";
 import {
@@ -39,7 +41,12 @@ import {
   resolveFixtureProviderNamespace,
 } from "../scripts/provider-registration.ts";
 import { buildSummaryReport } from "../scripts/render-report.ts";
-import { sanitizePayload } from "../scripts/sanitize-example.ts";
+import {
+  finalizeRunArtifacts,
+  initializeRunArtifacts,
+  updateRunProgress,
+} from "../scripts/run-artifacts.ts";
+import { getOperationSecretPropertyPaths, sanitizePayload } from "../scripts/sanitize-example.ts";
 import {
   API_QUALITY_CATEGORIES,
   DISCREPANCY_RULES,
@@ -175,6 +182,84 @@ describe("azure-arm-blackbox-test TypeSpec-native harness", () => {
     for (const dir of tempDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("redacts unannotated Key Vault ARM secret values without redacting other value fields", () => {
+    const secretProperties = getOperationSecretPropertyPaths({
+      pathTemplate: "/subscriptions/{id}/providers/Microsoft.KeyVault/vaults/{name}/secrets",
+      secretProperties: [],
+    });
+    expect(
+      sanitizePayload(
+        {
+          properties: { value: "private material", attributes: { value: "not secret" } },
+          value: [{ properties: { value: "private list material" } }],
+        },
+        { extraSecretPropertyPaths: secretProperties },
+      ),
+    ).toEqual({
+      properties: { value: "<redacted>", attributes: { value: "not secret" } },
+      value: [{ properties: { value: "<redacted>" } }],
+    });
+  });
+  it("exempts Key Vault secret values from round-trip checks without hiding other omissions", async () => {
+    const root = makeTempDir();
+    const ledger = await discoverSpecInventory({
+      specPath: createMinimalArmMockTypeSpecProject(root),
+      workDir: path.join(root, "run"),
+      apiVersion: "2025-01-01",
+    });
+    const template = ledger.operations.Widgets_CreateOrUpdate;
+    const contract = {
+      ...template,
+      pathTemplate:
+        "/subscriptions/{id}/resourceGroups/{group}/providers/Microsoft.KeyVault/vaults/{vault}/secrets/{name}",
+      writableBodyProperties: ["properties.value", "properties.droppedField"],
+    };
+    const requestBody = { properties: { value: "synthetic", droppedField: "expected" } };
+    const analyze = (operation: OperationContract, priorPutBody?: unknown) =>
+      analyzeBehavioralDiscrepancies({
+        contract: operation,
+        expectError: false,
+        priorPutBody,
+        exchanges: [
+          {
+            step: "initial",
+            timestamp: new Date().toISOString(),
+            durationMs: 1,
+            request: {
+              method: operation.method,
+              url: "https://management.azure.com/resource?api-version=2025-01-01",
+              headers: {},
+              body: operation.method === "PUT" ? requestBody : undefined,
+            },
+            response: { status: 200, headers: {}, body: { properties: {} } },
+          },
+        ],
+        observedLro: { detected: false, detectionSignals: [], pollCount: 0 },
+        requestSchemaErrors: [],
+        responseSchemaErrors: [],
+      }).find((d) => d.ruleId === DISCREPANCY_RULES.ROUNDTRIP_MUTABILITY_DRIFT);
+
+    expect(analyze(contract)?.evidence.droppedProperties).toEqual(["properties.droppedField"]);
+    expect(
+      analyze({ ...contract, method: "GET" }, requestBody)?.evidence.droppedProperties,
+    ).toEqual(["properties.droppedField"]);
+    const old = analyze({ ...contract, pathTemplate: template.pathTemplate });
+    expect(old?.evidence.droppedProperties).toEqual([
+      "properties.value",
+      "properties.droppedField",
+    ]);
+    if (!old) throw new Error("Expected the ordinary route to report both omissions.");
+    expect(reconcileSavedRoundTrip(old, contract)).toEqual([
+      expect.objectContaining({ evidence: { droppedProperties: ["properties.droppedField"] } }),
+    ]);
+    expect(
+      reconcileSavedRoundTrip(
+        { ...old, evidence: { droppedProperties: ["properties.value"] } },
+        contract,
+      ),
+    ).toEqual([]);
   });
 
   it("enforces origin, subscription, ownership, and disposable Resource Group guardrails strictly", () => {
@@ -335,6 +420,8 @@ describe("azure-arm-blackbox-test TypeSpec-native harness", () => {
     let managedIdentityState = "NotRegistered";
     let managedIdentityGetCount = 0;
     let managedIdentityRegisterPostCount = 0;
+    let vnetRequestBody: unknown;
+    let vnetApiVersion: string | null = null;
     const fixtureRgName = "rg-arm-blackbox-provider-test";
     const fixtureRunId = "provider-test-run";
 
@@ -390,6 +477,44 @@ describe("azure-arm-blackbox-test TypeSpec-native harness", () => {
         return;
       }
       const managedIdentityProviderPath = `/subscriptions/${REAL_SUB_ID}/providers/Microsoft.ManagedIdentity`;
+      if (
+        req.method === "GET" &&
+        reqUrl.pathname.toLowerCase() ===
+          `/subscriptions/${REAL_SUB_ID}/providers/Microsoft.Network`.toLowerCase()
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({ namespace: "Microsoft.Network", registrationState: "Registered" }),
+        );
+        return;
+      }
+      if (
+        (req.method === "PUT" || req.method === "GET") &&
+        reqUrl.pathname
+          .toLowerCase()
+          .startsWith(
+            `/subscriptions/${REAL_SUB_ID}/resourcegroups/${fixtureRgName}/providers/microsoft.network/virtualnetworks/`,
+          )
+      ) {
+        if (req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({ id: reqUrl.pathname, properties: { provisioningState: "Succeeded" } }),
+          );
+          return;
+        }
+        vnetApiVersion = reqUrl.searchParams.get("api-version");
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          vnetRequestBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({ id: reqUrl.pathname, properties: { provisioningState: "Succeeded" } }),
+          );
+        });
+        return;
+      }
       if (
         req.method === "GET" &&
         reqUrl.pathname.toLowerCase() === managedIdentityProviderPath.toLowerCase()
@@ -631,6 +756,27 @@ describe("azure-arm-blackbox-test TypeSpec-native harness", () => {
       pollIntervalMs: 1,
     });
     expect(identityFixture.kind).toBe("managed-identity");
+    const networkFixture = await provisionExternalFixture({
+      workDir: fixtureWorkDir,
+      kind: "vnet-subnet",
+      bearerToken: MOCK_TOKEN,
+      pollIntervalMs: 1,
+    });
+    expect(networkFixture.kind).toBe("vnet-subnet");
+    expect(vnetApiVersion).toBe("2023-11-01");
+    expect(vnetRequestBody).toMatchObject({
+      properties: {
+        subnets: [
+          {
+            name: "default",
+            properties: {
+              defaultOutboundAccess: false,
+              privateEndpointNetworkPolicies: "Disabled",
+            },
+          },
+        ],
+      },
+    });
     expect(managedIdentityRegisterPostCount).toBe(1);
     const persistedFixtureLedger = JSON.parse(
       fs.readFileSync(path.join(fixtureWorkDir, "coverage-ledger.json"), "utf8"),
@@ -1207,6 +1353,255 @@ interface DeletedStores {
       true,
     );
     expect(fs.existsSync(markdownPath)).toBe(true);
+
+    const runsDir = path.join(tempRoot, "runs");
+    const bundle = await finalizeRunArtifacts(workDir, runsDir);
+    const finalProgressFile = path.join(bundle.reviewDir, "progress.html");
+    const finalProgress = fs.readFileSync(finalProgressFile, "utf8");
+    expect(finalProgress).toContain("window.__ARM_BLACKBOX_PORTAL_DATA__ =");
+    expect(finalProgress).not.toContain("Run progress snapshot");
+    expect(finalProgress).not.toContain('<script src="./assets/');
+    updateRunProgress(workDir, "Stale worker update.");
+    expect(fs.readFileSync(finalProgressFile, "utf8")).toBe(finalProgress);
+    expect(path.relative(runsDir, bundle.reviewDir).split(path.sep).slice(0, 2)).toEqual([
+      "microsoft.mockwidget",
+      "2025-01-01",
+    ]);
+    const manifestFile = path.join(bundle.reviewDir, "manifest.json");
+    const originalManifest = fs.readFileSync(manifestFile, "utf8");
+    const originalRunId = (JSON.parse(originalManifest) as { runId: string }).runId;
+    expect(JSON.parse(originalManifest)).toMatchObject({
+      outcome: "finalized",
+      cleanupStatus: "deleted",
+      pendingOperations: 0,
+    });
+    const timestamps = JSON.parse(originalManifest) as {
+      discoveredAt: string;
+      finalizedAt: string;
+    };
+    expect(typeof timestamps.discoveredAt).toBe("string");
+    expect(typeof timestamps.finalizedAt).toBe("string");
+    const exportedReportText = fs.readFileSync(
+      path.join(bundle.reviewDir, "blackbox-report.json"),
+      "utf8",
+    );
+    const exportedReport = JSON.parse(exportedReportText) as { generatedExampleFiles: string[] };
+    expect(exportedReportText).not.toContain(REAL_SUB_ID);
+    expect(exportedReport.generatedExampleFiles).toContain(
+      path.join("examples", "Widgets_CreateOrUpdate.json"),
+    );
+    expect(fs.existsSync(path.join(bundle.reviewDir, "examples", "Widgets_Restart.json"))).toBe(
+      false,
+    );
+    expect(fs.existsSync(path.join(bundle.reviewDir, "traces"))).toBe(false);
+    expect(fs.existsSync(path.join(bundle.reviewDir, "scenario-plan.json"))).toBe(false);
+    const dag = JSON.parse(fs.readFileSync(path.join(bundle.reviewDir, "dag.json"), "utf8")) as {
+      graph: NonNullable<CoverageLedger["executionGraph"]>;
+    };
+    expect(dag.graph.edges.length).toBeGreaterThan(0);
+
+    await expect(finalizeRunArtifacts(workDir)).rejects.toThrow("already finalized");
+    const nextWorkDir = path.join(tempRoot, "next-work");
+    fs.mkdirSync(nextWorkDir);
+    const nextLedger = await discoverSpecInventory({
+      specPath: tspProjectDir,
+      apiVersion: "2025-01-01",
+      workDir: nextWorkDir,
+      resourceFilter: "Widgets_CreateOrUpdate",
+      subscriptionId: REAL_SUB_ID,
+    });
+    const nextReview = await initializeRunArtifacts(nextWorkDir, nextLedger, "latest", runsDir);
+    const progressFile = path.join(nextReview, "progress.html");
+    const initialProgress = fs.readFileSync(progressFile, "utf8");
+    expect(initialProgress).toContain("Run in progress");
+    expect(initialProgress).toContain(`<strong>0 of ${nextLedger.executionOrder.length}</strong>`);
+    const elapsedScript = /<script id="dashboard-elapsed-timer">([\s\S]*?)<\/script>/.exec(
+      initialProgress,
+    )?.[1];
+    if (!elapsedScript) throw new Error("Progress dashboard is missing its elapsed timer.");
+    const elapsed = { textContent: "" };
+    const startedAt = Date.parse(nextLedger.createdAt);
+    let now = startedAt + 59_000;
+    const scheduleElapsed = vi.fn<(tick: () => void, delay: number) => void>();
+    runInNewContext(elapsedScript, {
+      document: { getElementById: (id: string) => (id === "run-elapsed" ? elapsed : null) },
+      Date: { now: () => now },
+      setInterval: scheduleElapsed,
+    });
+    expect(elapsed.textContent).toBe("0h 0m 59s");
+    expect(scheduleElapsed).toHaveBeenCalledExactlyOnceWith(expect.any(Function), 1_000);
+    now = startedAt + 62_000;
+    scheduleElapsed.mock.calls[0][0]();
+    expect(elapsed.textContent).toBe("0h 1m 2s");
+    expect(finalProgress).not.toContain("dashboard-elapsed-timer");
+    for (const html of [initialProgress, finalProgress]) {
+      const refreshScript = /<script id="dashboard-auto-refresh">([\s\S]*?)<\/script>/.exec(
+        html,
+      )?.[1];
+      if (!refreshScript) throw new Error("Dashboard is missing the auto-refresh script.");
+      let drawerOpen = false;
+      const document = {
+        hidden: false,
+        body: { classList: { contains: (name: string) => name === "drawer-open" && drawerOpen } },
+      };
+      const reload = vi.fn();
+      const setInterval = vi.fn<(tick: () => void, delay: number) => void>();
+      runInNewContext(refreshScript, { document, setInterval, window: { location: { reload } } });
+      expect(setInterval).toHaveBeenCalledExactlyOnceWith(expect.any(Function), 60_000);
+      const [tick] = setInterval.mock.calls[0];
+      document.hidden = true;
+      tick();
+      document.hidden = false;
+      drawerOpen = true;
+      tick();
+      expect(reload).not.toHaveBeenCalled();
+      drawerOpen = false;
+      tick();
+      expect(reload).toHaveBeenCalledOnce();
+    }
+    const operationId = nextLedger.executionOrder[0];
+    updateLedgerAtomically(nextWorkDir, (current) => {
+      current.coverage[operationId].attempts = 1;
+      current.coverage[operationId].status = "passed";
+    });
+    updateRunProgress(nextWorkDir, "A probe result was saved.");
+    const nextProgress = fs.readFileSync(progressFile, "utf8");
+    expect(nextProgress).toContain(`<strong>1 of ${nextLedger.executionOrder.length}</strong>`);
+    expect(nextProgress).toContain(
+      `<dt>Pending</dt><dd>${nextLedger.executionOrder.length - 1}</dd>`,
+    );
+    expect(nextProgress).not.toContain(REAL_SUB_ID);
+    updateLedgerAtomically(nextWorkDir, (current) => {
+      current.coverage[operationId].attempts = 0;
+      current.coverage[operationId].status = "pending";
+    });
+    const baseline = fs.readFileSync(path.join(nextReview, "baseline.json"), "utf8");
+    expect(JSON.parse(baseline)).toMatchObject({
+      compatibleExamples: 1,
+      templates: [{ operationId: "Widgets_CreateOrUpdate" }],
+    });
+    expect(baseline).not.toContain(REAL_SUB_ID);
+    expect(Object.values(nextLedger.coverage).every((item) => item.status === "pending")).toBe(
+      true,
+    );
+    expect(fs.readFileSync(manifestFile, "utf8")).toBe(originalManifest);
+    expect(path.dirname(nextReview)).toBe(path.dirname(bundle.reviewDir));
+    expect(fs.existsSync(path.join(nextReview, "traces"))).toBe(false);
+    const thirdWorkDir = path.join(tempRoot, "third-work");
+    fs.mkdirSync(thirdWorkDir);
+    const thirdLedger = { ...nextLedger, runId: "third", createdAt: "2099-01-01T00:00:00.000Z" };
+    const thirdReview = await initializeRunArtifacts(thirdWorkDir, thirdLedger, "latest", runsDir);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(thirdReview, "baseline.json"), "utf8")),
+    ).toMatchObject({
+      runId: originalRunId,
+    });
+    const partialManifestPath = path.join(thirdReview, "manifest.json");
+    const partialManifest = JSON.parse(fs.readFileSync(partialManifestPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    fs.writeFileSync(
+      partialManifestPath,
+      JSON.stringify({ ...partialManifest, outcome: "finalized", pendingOperations: 1 }),
+    );
+    fs.mkdirSync(path.join(thirdReview, "examples"));
+    const latestWorkDir = path.join(tempRoot, "latest-work");
+    fs.mkdirSync(latestWorkDir);
+    const latestReview = await initializeRunArtifacts(
+      latestWorkDir,
+      { ...thirdLedger, runId: "latest" },
+      "latest",
+      runsDir,
+    );
+    expect(
+      JSON.parse(fs.readFileSync(path.join(latestReview, "baseline.json"), "utf8")),
+    ).toMatchObject({
+      runId: originalRunId,
+    });
+    const invalidWorkDir = path.join(tempRoot, "invalid-work");
+    fs.mkdirSync(invalidWorkDir);
+    await expect(
+      initializeRunArtifacts(
+        invalidWorkDir,
+        { ...thirdLedger, apiVersion: "../outside" },
+        undefined,
+        runsDir,
+      ),
+    ).rejects.toThrow("Invalid API version");
+    await expect(
+      initializeRunArtifacts(invalidWorkDir, thirdLedger, undefined, runsDir),
+    ).rejects.toThrow();
+    const explicitWorkDir = path.join(tempRoot, "explicit-work");
+    fs.mkdirSync(explicitWorkDir);
+    const explicitReview = await initializeRunArtifacts(
+      explicitWorkDir,
+      { ...thirdLedger, runId: "explicit" },
+      bundle.reviewDir,
+      runsDir,
+    );
+    expect(
+      JSON.parse(fs.readFileSync(path.join(explicitReview, "baseline.json"), "utf8")),
+    ).toMatchObject({
+      runId: originalRunId,
+    });
+    fs.mkdirSync(path.join(runsDir, "private"));
+    await expect(
+      initializeRunArtifacts(
+        path.join(runsDir, "private"),
+        { ...thirdLedger, runId: "overlap" },
+        undefined,
+        runsDir,
+      ),
+    ).rejects.toThrow("must not overlap");
+    const scenarioPlanFile = path.join(nextWorkDir, "scenario-plan-input.json");
+    const scenarioPlan = {
+      sources: [
+        {
+          url: "https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access",
+          decisions: ["Disable default outbound access."],
+          inferredDependencies: ["An explicit outbound method may be needed."],
+          apiApplicability: "Older API versions retain the earlier default.",
+        },
+      ],
+    };
+    fs.writeFileSync(
+      scenarioPlanFile,
+      JSON.stringify({
+        sources: [
+          { ...scenarioPlan.sources[0], url: "https://learn.microsoft.com.evil.example/test" },
+        ],
+      }),
+    );
+    await expect(
+      runCli(["finalize", "--work-dir", nextWorkDir, "--scenario-plan", scenarioPlanFile]),
+    ).rejects.toThrow("Invalid scenario plan");
+    expect(
+      JSON.parse(fs.readFileSync(path.join(nextReview, "manifest.json"), "utf8")),
+    ).toMatchObject({
+      outcome: "discovered",
+    });
+    fs.writeFileSync(
+      scenarioPlanFile,
+      JSON.stringify({
+        sources: [{ ...scenarioPlan.sources[0], decisions: [`subscription ${REAL_SUB_ID}`] }],
+      }),
+    );
+    await expect(
+      runCli(["finalize", "--work-dir", nextWorkDir, "--scenario-plan", scenarioPlanFile]),
+    ).rejects.toThrow("Invalid scenario plan");
+    fs.writeFileSync(scenarioPlanFile, JSON.stringify(scenarioPlan));
+    await runCli(["finalize", "--work-dir", nextWorkDir, "--scenario-plan", scenarioPlanFile]);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(nextReview, "scenario-plan.json"), "utf8")),
+    ).toEqual(scenarioPlan);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(nextReview, "manifest.json"), "utf8")),
+    ).toMatchObject({
+      outcome: "finalized",
+      pendingOperations: nextLedger.executionOrder.length,
+      baseline: { runId: originalRunId },
+    });
   });
 
   it("auto-interpolates URL slots + priorPutBody and enforces all V2 security, LRO, multi-page, secret, and AST constraint rules", async () => {
@@ -2049,7 +2444,7 @@ interface PrivateConns {
     expect(fs.existsSync(finalReport.htmlIndexPath!)).toBe(true);
     const htmlText = fs.readFileSync(finalReport.htmlIndexPath!, "utf8");
     expect(htmlText).toContain('id="operationsPagination"');
-    expect(htmlText).toContain('id="parametersPagination"');
+    expect(htmlText).not.toContain('id="parametersPagination"');
     expect(htmlText).toContain('id="discrepanciesPagination"');
     expect(htmlText).toContain('id="discCategoryFilter"');
     expect(htmlText).toContain('id="discCategoryCards"');
@@ -2087,6 +2482,7 @@ interface PrivateConns {
         d.ruleId === DISCREPANCY_RULES.SCHEMA_RESPONSE_DRIFT,
     );
     expect(listSchemaDisc?.evidence?.statusCode).toBe(200);
+    expect(listSchemaDisc?.severity).toBe("blocking");
     expect(listSchemaDisc?.relatedLocations?.some((r) => r.role === "property")).toBe(true);
     expect(listSchemaDisc?.relatedLocations?.every((r) => (r.snippet?.lines.length ?? 0) > 0)).toBe(
       true,
@@ -2097,6 +2493,23 @@ interface PrivateConns {
       path.join(finalReport.htmlDir!, "assets", "portal-data.json"),
       "utf8",
     );
+    expect(portalDataText).not.toContain('"parameterCoverage"');
+    expect(portalDataText).not.toContain('"parameterStats"');
+    const failedOperation = JSON.parse(portalDataText).services[0].operations.find(
+      (operation: { operationId: string }) => operation.operationId === "Vaults_Delete",
+    );
+    expect(failedOperation.examples).toEqual([]);
+    expect(failedOperation.sentRequests).toEqual([
+      expect.objectContaining({
+        status: 202,
+        succeeded: false,
+        parameters: expect.objectContaining({ "api-version": expect.any(String) }),
+        responses: [
+          expect.objectContaining({ step: "initial", status: 202 }),
+          expect.objectContaining({ step: "poll", status: 200 }),
+        ],
+      }),
+    ]);
     expect(portalDataText).not.toContain(tempRoot.replace(/\\/g, "/"));
     expect(portalDataText).not.toContain(tempRoot.replace(/\\/g, "\\\\"));
     expect(mdText).toContain("- **TypeSpec Provenance**:");
@@ -2984,6 +3397,12 @@ interface KvItems {
       requestSchemaErrors: [],
       responseSchemaErrors: [],
     });
+    expect(err400Discrepancies).toContainEqual(
+      expect.objectContaining({
+        ruleId: DISCREPANCY_RULES.SCHEMA_REQUEST_REJECTED,
+        severity: "blocking",
+      }),
+    );
     expect(JSON.stringify(err400Discrepancies)).not.toContain("RAW_400_SECRET_PROOF_987");
     expect(JSON.stringify(err400Discrepancies)).toContain("<redacted>");
 

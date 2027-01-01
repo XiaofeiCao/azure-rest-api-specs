@@ -13,7 +13,7 @@ Achieving 100% operation coverage on an ARM service requires executing operation
 2. **External Cross-RP Setup Fixtures** (`cli.ts fixture`):
    - Provisioned inside the same `rg-arm-blackbox-<svc>-<rand>` Resource Group before creating resources that reference them:
      - `--kind managed-identity`: Creates `Microsoft.ManagedIdentity/userAssignedIdentities` so `identity.type = "SystemAssigned, UserAssigned"` can be tested on the parent resource.
-     - `--kind vnet-subnet`: Creates `Microsoft.Network/virtualNetworks` (`10.42.0.0/16`, `default` subnet with `privateEndpointNetworkPolicies: "Disabled"`).
+     - `--kind vnet-subnet`: Creates `Microsoft.Network/virtualNetworks` (`10.42.0.0/16`, `default` subnet with `privateEndpointNetworkPolicies: "Disabled"` and `defaultOutboundAccess: false`). Workloads requiring public outbound connectivity need an explicit outbound method.
      - `--kind storage-account`: Creates `Microsoft.Storage/storageAccounts` (`Standard_LRS`, `StorageV2`, `allowBlobPublicAccess: false`).
      - `--kind log-analytics`: Creates `Microsoft.OperationalInsights/workspaces` (`PerGB2018`).
      - `--kind custom --resource-path "providers/<RP>/<type>/<name>" --api-version <ver> --body-file <json>`: Safely provisions any other cross-RP prerequisite (Key Vault, Compute VM, EventHub, ServiceBus, etc.) inside the disposable RG with full RG-ownership and cross-scope Resource ID guardrails.

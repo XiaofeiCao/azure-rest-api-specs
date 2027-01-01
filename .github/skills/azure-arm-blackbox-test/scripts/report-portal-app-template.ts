@@ -1,10 +1,15 @@
 // Generated browser client script emitted as <work-dir>/report-html/assets/app.js
+import { summarizeOutcomes, wasAttempted } from "./report-dashboard.ts";
+
 export const REPORT_PORTAL_APP_JS = `(function () {
   "use strict";
 
   const { document, window, fetch } = globalThis;
+  const wasAttempted = ${wasAttempted.toString()};
+  const summarizeOutcomes = ${summarizeOutcomes.toString()};
 
   const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
+  const OPERATION_PAGE_SIZE_OPTIONS = [20, ...PAGE_SIZE_OPTIONS];
 
   const API_QUALITY_CATEGORY_ORDER = [
     "Breaking Change in Live API",
@@ -17,11 +22,12 @@ export const REPORT_PORTAL_APP_JS = `(function () {
   const state = {
     bundle: null,
     selectedServiceId: "all",
-    activeTab: "operations",
+    activeTab: "overview",
     lastDrawerTrigger: null,
+    drawerHistory: [],
+    operationSort: { key: null, descending: false },
     pagination: {
-      operations: { page: 1, pageSize: 50 },
-      parameters: { page: 1, pageSize: 50 },
+      operations: { page: 1, pageSize: 20 },
       discrepancies: { page: 1, pageSize: 25 },
     },
   };
@@ -31,9 +37,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
       state.pagination[tabKey].page = 1;
       return;
     }
-    state.pagination.operations.page = 1;
-    state.pagination.parameters.page = 1;
-    state.pagination.discrepancies.page = 1;
+    Object.values(state.pagination).forEach((pager) => { pager.page = 1; });
   }
 
   function paginateItems(items, tabKey) {
@@ -93,7 +97,8 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     const { page, pageSize, totalItems, totalPages, startIdx, endIdx } = pageMeta;
     const seq = buildPageSequence(page, totalPages);
 
-    const sizeOptionsHtml = PAGE_SIZE_OPTIONS.map(
+    const sizes = tabKey === "operations" ? OPERATION_PAGE_SIZE_OPTIONS : PAGE_SIZE_OPTIONS;
+    const sizeOptionsHtml = sizes.map(
       (size) =>
         \`<option value="\${size}"\${size === pageSize ? " selected" : ""}>\${size} / page</option>\`,
     ).join("");
@@ -177,101 +182,12 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     }
   }
 
-  function clampPct(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) {
-      return 0;
-    }
-    return Math.max(0, Math.min(100, Number(num.toFixed(1))));
-  }
-
-  function pct(num, den) {
-    return den === 0 ? 100 : Number(((num / den) * 100).toFixed(1));
-  }
-
   function getScopedServices() {
     if (!state.bundle) return [];
     if (state.selectedServiceId === "all") {
       return state.bundle.services;
     }
     return state.bundle.services.filter((s) => s.serviceId === state.selectedServiceId);
-  }
-
-  function computeScopeMetrics(services) {
-    let totalOps = 0;
-    let testedOps = 0;
-    let passedClean = 0;
-    let passedMismatch = 0;
-    let blocked = 0;
-    let failed = 0;
-    let totalDisc = 0;
-    let blockingDisc = 0;
-    let warningDisc = 0;
-    let examples = 0;
-    let oavCompleteExamples = 0;
-
-    const byLocation = {
-      path: { total: 0, exercised: 0 },
-      query: { total: 0, exercised: 0 },
-      header: { total: 0, exercised: 0 },
-      body: { total: 0, exercised: 0 },
-    };
-    let reqTotal = 0;
-    let reqEx = 0;
-    let optTotal = 0;
-    let optEx = 0;
-
-    for (const s of services) {
-      totalOps += s.apiCoverage.totalOperations;
-      testedOps += s.apiCoverage.testedOperations;
-      passedClean += s.apiCoverage.passedClean;
-      passedMismatch += s.apiCoverage.passedWithMismatch;
-      blocked += s.apiCoverage.blocked;
-      failed += s.apiCoverage.failedServiceError;
-      totalDisc += s.discrepancySummary.total;
-      blockingDisc += s.discrepancySummary.blocking;
-      warningDisc += s.discrepancySummary.warning;
-      examples += s.generatedExamplesCount;
-      oavCompleteExamples += Number(s.oavCompleteExamplesCount) || 0;
-
-      const p = s.parameterCoverage;
-      reqTotal += p.requiredTotal;
-      reqEx += p.requiredExercised;
-      optTotal += p.optionalTotal;
-      optEx += p.optionalExercised;
-      for (const loc of ["path", "query", "header", "body"]) {
-        byLocation[loc].total += p.byLocation[loc].total;
-        byLocation[loc].exercised += p.byLocation[loc].exercised;
-      }
-    }
-
-    const paramTotal = reqTotal + optTotal;
-    const paramEx = reqEx + optEx;
-    return {
-      serviceCount: services.length,
-      totalOps,
-      testedOps,
-      apiPct: pct(testedOps, totalOps),
-      passedClean,
-      passedMismatch,
-      blocked,
-      failed,
-      paramTotal,
-      paramEx,
-      paramPct: pct(paramEx, paramTotal),
-      reqTotal,
-      reqEx,
-      reqPct: pct(reqEx, reqTotal),
-      optTotal,
-      optEx,
-      optPct: pct(optEx, optTotal),
-      byLocation,
-      totalDisc,
-      blockingDisc,
-      warningDisc,
-      examples,
-      oavCompleteExamples,
-    };
   }
 
   function statusBadgeHtml(status) {
@@ -304,6 +220,40 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     return \`<span class="canary-pill" title="Custom / Canary ARM endpoint">\${esc(label)}</span>\`;
   }
 
+  const percentFormat = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+
+  function renderMetricCounts(counts, total, tab, serviceId) {
+    return \`<dl class="metric-counts">\${counts.map(([label, count, tone, filter]) => {
+      const share = total > 0
+        ? \` <span class="metric-share">(\${esc(percentFormat.format(count / total))})</span>\`
+        : "";
+      return \`<div data-metric-tone="\${tone}" data-metric-tab="\${tab}" data-metric-filter="\${filter}" data-metric-service="\${esc(serviceId)}"><dt>\${esc(label)}:</dt> <dd>
+        <button type="button" class="metric-count"
+          aria-label="View \${esc(count)} \${esc(label.toLowerCase())} \${tab}">\${esc(count)}</button>\${share}</dd></div>\`;
+    }).join("")}</dl>\`;
+  }
+
+  const runStatusBadges = new Map([
+    ["planning", ["Planning", "neutral"]],
+    ["running", ["Running", "neutral"]],
+    ["reviewing", ["Reviewing", "warning"]],
+    ["completed", ["Completed", "passed"]],
+    ["incomplete", ["Incomplete", "warning"]],
+  ]);
+
+  function renderRunStatus(status) {
+    const badge = runStatusBadges.get(status?.phase);
+    if (!badge) return "Not recorded";
+    const [label, tone] = badge;
+    const remaining = status.remainingReview;
+    const detail = status.phase === "incomplete"
+      ? "Probe completion or cleanup not verified."
+      : remaining > 0
+        ? \`AI review: \${remaining} \${remaining === 1 ? "finding" : "findings"} remaining.\`
+        : "";
+    return \`<span class="badge badge-\${tone}"\${detail ? \` title="\${esc(detail)}"\` : ""}>\${label}</span>\`;
+  }
+
   function renderServicesGrid() {
     const grid = document.getElementById("servicesGrid");
     const allBtn = document.getElementById("selectAllServicesBtn");
@@ -315,6 +265,31 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     grid.innerHTML = state.bundle.services
       .map((svc) => {
         const isSelected = state.selectedServiceId === svc.serviceId || !multiService;
+        const outcomes = svc.dashboard?.outcomes || summarizeOutcomes(svc.operations);
+        const operationCounts = [
+          ["All", outcomes.discovered, "total", "all"],
+          ["Passed", outcomes.passed, "success", "passed-any"],
+          ["Failed", outcomes.failed, "danger", "failed_service_error"],
+          ["Skipped", outcomes.skipped, "neutral", "not-run"],
+        ];
+        if (outcomes.attemptedOther) operationCounts.push(["Unresolved", outcomes.attemptedOther, "warning", "unresolved"]);
+        const findings = svc.discrepancySummary;
+        const discrepancyCounts = [
+          ["All", findings.total ?? 0, "total", "all"],
+          ["Error", findings.blocking ?? 0, "danger", "blocking"],
+          ["Warning", findings.warning ?? 0, "warning", "warning"],
+          ["Info", findings.info ?? 0, "info", "info"],
+        ];
+        const metrics = svc.dashboard?.metrics;
+        const runStart = Date.parse(metrics?.startUtc);
+        const hasRunStart = Number.isFinite(runStart);
+        const runDate = hasRunStart ? runStart : Date.parse(svc.testedAt);
+        const runDateText = Number.isFinite(runDate)
+          ? new Date(runDate).toISOString().slice(5, 16).replace("T", " ") + " UTC"
+          : "Not recorded";
+        const durationLabel = metrics?.elapsedProvenance?.startsWith("Derived")
+          ? "Derived interval"
+          : "Elapsed time";
         const specUrl = safeHttpsUrl(svc.githubSpecUrl);
         const specHtml = specUrl
           ? \`<a href="\${esc(specUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="1">\${esc(svc.specRelativeDir)} ↗</a>\`
@@ -322,44 +297,55 @@ export const REPORT_PORTAL_APP_JS = `(function () {
         const selectBtnHtml = multiService
           ? \`<button type="button" class="btn btn-secondary btn-sm \${isSelected ? "active" : ""}" aria-pressed="\${isSelected ? "true" : "false"}" data-select-service="\${esc(svc.serviceId)}">\${isSelected ? "Selected ✓" : "Filter to Run"}</button>\`
           : "";
+        const endpointBadge = renderEndpointBadge(svc.armBaseUrl);
         return \`
           <div class="service-card \${isSelected ? "selected" : ""}" data-service-id="\${esc(svc.serviceId)}">
             <div class="service-card-top">
               <div>
-                <div class="service-ns">\${esc(svc.providerNamespace)}</div>
+                <div class="service-ns tag-row">
+                  <span>\${esc(svc.providerNamespace)}</span>
+                  <span class="version-tag">\${esc(svc.apiVersion)}</span>
+                </div>
                 <div class="muted">\${specHtml}</div>
               </div>
-              <div class="tag-row">
-                \${renderEndpointBadge(svc.armBaseUrl)}
-                <span class="version-tag">\${esc(svc.apiVersion)}</span>
-                \${selectBtnHtml}
-              </div>
+              \${endpointBadge || selectBtnHtml ? \`<div class="tag-row">\${endpointBadge}\${selectBtnHtml}</div>\` : ""}
             </div>
             <div class="service-metrics">
               <div class="mini-metric">
-                <div class="mini-metric-label">API Coverage</div>
-                <div class="mini-metric-val">\${clampPct(svc.apiCoverage.coveragePercent)}%</div>
-                <div class="mini-metric-sub">\${Number(svc.apiCoverage.testedOperations) || 0} / \${Number(svc.apiCoverage.totalOperations) || 0} ops</div>
-              </div>
-              <div class="mini-metric">
-                <div class="mini-metric-label">Param Coverage</div>
-                <div class="mini-metric-val">\${clampPct(svc.parameterCoverage.percent)}%</div>
-                <div class="mini-metric-sub">Req \${clampPct(svc.parameterCoverage.requiredPercent)}% · Opt \${clampPct(svc.parameterCoverage.optionalPercent)}%</div>
+                <div class="mini-metric-label">Operations</div>
+                \${renderMetricCounts(operationCounts, outcomes.discovered, "operations", svc.serviceId)}
               </div>
               <div class="mini-metric">
                 <div class="mini-metric-label">Discrepancies</div>
-                <div class="mini-metric-val">\${Number(svc.discrepancySummary.total) || 0}</div>
-                <div class="mini-metric-sub">\${Number(svc.generatedExamplesCount) || 0} examples (\${Number(svc.oavCompleteExamplesCount) || 0} OAV-ready)</div>
+                \${renderMetricCounts(discrepancyCounts, findings.total, "discrepancies", svc.serviceId)}
+              </div>
+              <div class="mini-metric">
+                <div class="mini-metric-label">Run metrics</div>
+                <dl class="metric-counts">
+                  <div><dt>Status:</dt> <dd>\${renderRunStatus(svc.runStatus)}</dd></div>
+                  <div><dt>\${durationLabel}:</dt> <dd>\${metricValue(metrics?.elapsedSeconds, " s", "Not recorded")}</dd></div>
+                  \${renderTokenMetric(metrics)}
+                  <div><dt>\${hasRunStart ? "Run start" : "Report date"}:</dt> <dd>\${esc(runDateText)}</dd></div>
+                  <div><dt>Region:</dt> <dd>\${esc(svc.region || "Not recorded")}</dd></div>
+                </dl>
               </div>
             </div>
             <div class="service-footer">
-              <span>Region: <strong>\${esc(svc.region || "n/a")}</strong> · Test RG: <strong>\${esc(svc.rgCleanupStatus || "n/a")}</strong></span>
-              <span>Tested \${esc(String(svc.testedAt || "").slice(0, 10))}</span>
+              <span>Test RG: <strong>\${esc(svc.rgCleanupStatus || "n/a")}</strong></span>
+              <span>\${Number(svc.generatedExamplesCount) || 0} examples (\${Number(svc.oavCompleteExamplesCount) || 0} OAV-ready)</span>
             </div>
           </div>
         \`;
       })
       .join("");
+
+    grid.querySelectorAll("[data-metric-tab]").forEach((row) => {
+      row.addEventListener("click", (event) => {
+        event.stopPropagation();
+        state.selectedServiceId = row.dataset.metricService;
+        showFilteredDetails(row.dataset.metricTab, row.dataset.metricFilter);
+      });
+    });
 
     grid.querySelectorAll("[data-ext-link]").forEach((link) => {
       link.addEventListener("click", (ev) => ev.stopPropagation());
@@ -386,44 +372,136 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     }
   }
 
-  function renderKpis(metrics) {
-    const kpiGrid = document.getElementById("kpiGrid");
-    kpiGrid.innerHTML = \`
-      <div class="kpi-card">
-        <div class="kpi-label">Validated Mgmt Services</div>
-        <div class="kpi-value">\${metrics.serviceCount}</div>
-        <div class="kpi-detail">\${metrics.examples} pure-wire examples (\${metrics.oavCompleteExamples} OAV-complete)</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">API Operation Coverage</div>
-        <div class="kpi-value">\${clampPct(metrics.apiPct)}%</div>
-        <div class="kpi-detail">
-          <strong>\${metrics.testedOps} / \${metrics.totalOps}</strong> operations
-          (Clean: \${metrics.passedClean} · Mismatch: \${metrics.passedMismatch} · Blocked: \${metrics.blocked})
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill green" style="width: \${clampPct(metrics.apiPct)}%"></div>
-        </div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Parameter &amp; Body Coverage</div>
-        <div class="kpi-value">\${clampPct(metrics.paramPct)}%</div>
-        <div class="kpi-detail">
-          <strong>\${metrics.paramEx} / \${metrics.paramTotal}</strong> params
-          (Required: <strong>\${clampPct(metrics.reqPct)}%</strong> [\${metrics.reqEx}/\${metrics.reqTotal}] · Optional: <strong>\${clampPct(metrics.optPct)}%</strong> [\${metrics.optEx}/\${metrics.optTotal}])
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill" style="width: \${clampPct(metrics.paramPct)}%"></div>
-        </div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Spec-vs-Live Discrepancies</div>
-        <div class="kpi-value">\${metrics.totalDisc}</div>
-        <div class="kpi-detail">
-          Blocking: <strong>\${metrics.blockingDisc}</strong> · Warning: <strong>\${metrics.warningDisc}</strong>
-        </div>
-      </div>
-    \`;
+  function metricValue(value, unit, unavailable = "Not recorded / unavailable") {
+    return typeof value === "number" && Number.isFinite(value)
+      ? esc(value.toLocaleString(undefined, { maximumFractionDigits: 3 })) + (unit || "")
+      : unavailable;
+  }
+
+  function renderTokenMetric(metrics) {
+    const { inputTokens, outputTokens, cacheReadTokens, tokenMeasurementPartial,
+      tokenMeasurementScope, tokenMeasurementReason } = metrics ?? {};
+    const hasInput = Number.isFinite(inputTokens);
+    const hasOutput = Number.isFinite(outputTokens);
+    const hasCacheReads = Number.isFinite(cacheReadTokens);
+    const hasCounts = hasInput || hasOutput || hasCacheReads;
+    const isPartial = hasCounts && (tokenMeasurementPartial || !hasInput || !hasOutput);
+    const value = hasInput && hasOutput ? metricValue(inputTokens + outputTokens)
+      : hasInput ? metricValue(inputTokens, " input")
+      : hasOutput ? metricValue(outputTokens, " output")
+      : hasCacheReads ? metricValue(cacheReadTokens, " cache reads")
+      : "Not recorded";
+    const detail = [
+      tokenMeasurementScope,
+      hasCacheReads ? "Cache reads: " + cacheReadTokens.toLocaleString() : "",
+      tokenMeasurementReason,
+    ].filter(Boolean).join(" ");
+    return \`<div><dt>Copilot tokens\${isPartial ? " (partial)" : ""}:</dt>
+      <dd\${detail ? \` title="\${esc(detail)}"\` : ""}>\${value}</dd></div>\`;
+  }
+
+  function matchesOperationStatus(operation, filter) {
+    if (filter === "not-run") return !wasAttempted(operation);
+    if (filter === "passed-any") {
+      return wasAttempted(operation) && ["passed", "passed_with_mismatch"].includes(operation.status);
+    }
+    if (filter === "unresolved") {
+      return wasAttempted(operation) && !["passed", "passed_with_mismatch", "failed_service_error"].includes(operation.status);
+    }
+    if (filter === "failed_service_error") {
+      return operation.status === filter && wasAttempted(operation);
+    }
+    return filter === "all" || operation.status === filter;
+  }
+
+  function renderOverview(services) {
+    const findings = services.flatMap((service) =>
+      service.discrepancies.map((item, index) => ({ service, item, index })));
+    const operations = services.flatMap((service) =>
+      service.operations.map((item) => ({ service, item })));
+    const groups = [
+      ["error discrepancies", "discrepancies", "blocking", findings.filter(({ item }) => item.severity === "blocking")],
+      ["warning discrepancies", "discrepancies", "warning", findings.filter(({ item }) => item.severity === "warning")],
+      ["failed operations", "operations", "failed_service_error", operations.filter(({ item }) => matchesOperationStatus(item, "failed_service_error"))],
+      ["skipped or not-run operations", "operations", "not-run", operations.filter(({ item }) => matchesOperationStatus(item, "not-run"))],
+    ].filter(([, , , items]) => items.length);
+
+    document.getElementById("overviewHighlights").innerHTML = groups.length
+      ? \`<div class="overview-highlights">\${groups.map(([label, tab, filter, items]) => \`<section class="priority-card" data-priority-kind="\${filter}">
+          <h3>Review \${label} <span class="priority-count">\${items.length}</span></h3>
+          <ul>\${items.slice(0, 3).map(({ service, item, index }) => {
+            const runLabel = services.length > 1
+              ? service.providerNamespace + " " + service.apiVersion +
+                (service.dashboard?.runId ? " · " + service.dashboard.runId : "")
+              : "";
+            const detailLabel = [item.ruleId, runLabel].filter(Boolean).join(" · ");
+            return \`<li><button type="button" class="op-link-btn priority-item" data-priority-service="\${esc(service.serviceId)}"
+              data-priority-operation="\${esc(item.operationId)}"\${index === undefined ? "" : \` data-priority-finding="\${index}"\`}>
+              <span><strong>\${esc(item.operationId)}</strong>\${detailLabel ? \`<small>\${esc(detailLabel)}</small>\` : ""}</span>
+              <span class="priority-arrow" aria-hidden="true">→</span>
+            </button></li>\`;
+          }).join("")}</ul>
+          <button type="button" class="op-link-btn priority-all" data-overview-tab="\${tab}" data-overview-filter="\${filter}">
+            View all \${label} <span aria-hidden="true">→</span></button>
+        </section>\`).join("")}</div>\`
+      : "<p>No errors, warnings, failed probes, or coverage gaps in the selected runs.</p>";
+  }
+
+  function getRequestPayloads(operation) {
+    if (operation.sentRequests?.some((request) => request.responses?.length)) {
+      return operation.sentRequests.filter((request) => request.responses?.length);
+    }
+    return operation.examples.map(({ name, content }) => ({
+      name, parameters: content?.parameters, responses: content?.responses, fromExample: true,
+    }));
+  }
+
+  function getOperationExamples(operation) {
+    const generated = operation.examples.map(({ name, content }) => ({
+      name, content, label: "Generated from live response",
+    }));
+    const references = (operation.referenceExamples ?? []).map(({ name, file }) => ({
+      name, file, label: "TypeSpec reference",
+    }));
+    const observed = !generated.length && operation.sentRequests?.find((request) => request.responses?.length);
+    const drafts = observed ? [{
+      name: observed.name, label: "Draft from live payloads — not validated",
+      content: { parameters: observed.parameters, responses: observed.responses },
+    }] : [];
+    return [...references, ...generated, ...drafts];
+  }
+
+  function isCrossProviderOperation(service, operation) {
+    const provider = /^([\\w-]+(?:\\.[\\w-]+)+)\\//.exec(operation?.resourceType || "")?.[1];
+    return Boolean(provider && provider.toLowerCase() !== service.providerNamespace.toLowerCase());
+  }
+
+  function operationDetails(service, operation) {
+    const blocker = operation.blockerReason?.trim();
+    if (operation.status === "failed_service_error") {
+      const failedProbe = operation.sentRequests?.findLast((probe) => probe.succeeded === false);
+      const failedResponse = failedProbe?.responses?.findLast((response) => response.status >= 400);
+      const error = failedResponse?.body?.error;
+      const errorText = [error?.code, error?.message]
+        .filter((value) => typeof value === "string" && value.trim()).join(": ");
+      if (errorText) return \`HTTP \${failedResponse.status}: \${errorText}\`;
+      if (blocker) return blocker;
+      const status = failedResponse?.status ?? operation.lastHttpStatus;
+      return status >= 400 ? \`HTTP \${status} (no error detail recorded)\` : "No error detail recorded";
+    }
+    if (operation.status === "passed_with_mismatch") {
+      const findings = service.discrepancies.filter((finding) => finding.operationId === operation.operationId);
+      const first = findings[0];
+      if (!first) return "No discrepancy detail recorded";
+      const note = first.ruleId === "SCHEMA-RESPONSE-DRIFT" && first.actualWireBehavior
+        ? first.actualWireBehavior
+        : first.summary;
+      return findings.length > 1 ? \`\${note} (+\${findings.length - 1} more)\` : note;
+    }
+    if (operation.status === "skipped" || operation.status === "blocked") {
+      return blocker || "No reason recorded";
+    }
+    return blocker || "";
   }
 
   function renderOperationsTable(services) {
@@ -434,17 +512,29 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     const rows = [];
     for (const svc of services) {
       for (const op of svc.operations) {
-        if (statusFilter !== "all" && op.status !== statusFilter) continue;
+        if (!matchesOperationStatus(op, statusFilter)) continue;
         if (methodFilter !== "all" && op.method !== methodFilter) continue;
+        const details = operationDetails(svc, op);
         if (search) {
           const hay =
-            \`\${svc.providerNamespace} \${op.operationId} \${op.pathTemplate} \${op.sourceLabel || ""} \${op.resourceType}\`.toLowerCase();
+            \`\${svc.providerNamespace} \${op.operationId} \${op.pathTemplate} \${op.sourceLabel || ""} \${op.resourceType} \${details}\`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
-        rows.push({ svc, op });
+        rows.push({ svc, op, details });
       }
     }
 
+    const { key, descending } = state.operationSort;
+    if (key) {
+      rows.sort(({ op: a, details: detailsA }, { op: b, details: detailsB }) => {
+        const left = key === "details" ? detailsA : a[key];
+        const right = key === "details" ? detailsB : b[key];
+        const order = key === "discrepancyCount"
+          ? (left ?? 0) - (right ?? 0)
+          : String(left ?? "").localeCompare(String(right ?? ""), undefined, { numeric: true });
+        return descending ? -order : order;
+      });
+    }
     document.getElementById("opsTabCount").textContent = String(rows.length);
 
     const tbody = document.getElementById("operationsTableBody");
@@ -454,17 +544,12 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     );
     if (rows.length === 0) {
       tbody.innerHTML =
-        '<tr><td colspan="8" class="muted">No operations match the active filters.</td></tr>';
+        '<tr><td colspan="7" class="muted">No operations match the active filters.</td></tr>';
       return;
     }
 
     tbody.innerHTML = pageMeta.pageItems
-      .map(({ svc, op }) => {
-        const lroBadge = op.observedLro?.detected
-          ? \`<span class="badge badge-neutral" title="Polled \${Number(op.observedLro.pollCount) || 0}x via \${esc(op.observedLro.pollingHeaderUsed || "wire")}">LRO (\${Number(op.observedLro.pollCount) || 0} polls)</span>\`
-          : op.isLroDeclared
-            ? \`<span class="badge badge-neutral">LRO (sync \${Number(op.lastHttpStatus) || 200})</span>\`
-            : "";
+      .map(({ svc, op, details }) => {
         const srcUrl = safeHttpsUrl(op.githubSourceUrl);
         const sourceCell = srcUrl
           ? \`<a href="\${esc(srcUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="1"><code>\${esc(op.sourceLabel)}</code></a>\`
@@ -473,32 +558,20 @@ export const REPORT_PORTAL_APP_JS = `(function () {
             : "-";
 
         return \`
-          <tr class="clickable-row" data-svc="\${esc(svc.serviceId)}" data-op="\${esc(op.operationId)}">
-            <td>
-              <div><strong>\${esc(svc.providerNamespace.replace(/^Microsoft\\./, ""))}</strong></div>
-              <div class="muted">\${esc(svc.apiVersion)}</div>
-            </td>
+          <tr class="clickable-row\${isCrossProviderOperation(svc, op) ? " external-operation" : ""}" data-svc="\${esc(svc.serviceId)}" data-op="\${esc(op.operationId)}">
+            <td>\${statusBadgeHtml(op.status)}</td>
+            <td>\${op.discrepancyCount > 0 ? \`<span class="badge badge-warning">\${Number(op.discrepancyCount)}</span>\` : '<span class="muted">0</span>'}</td>
             <td>
               <button type="button" class="op-link-btn" data-open-svc="\${esc(svc.serviceId)}" data-open-op="\${esc(op.operationId)}"><strong><code>\${esc(op.operationId)}</code></strong></button>
-              \${op.blockerReason ? \`<div class="muted">\${esc(String(op.blockerReason).slice(0, 85))}</div>\` : ""}
+              \${isCrossProviderOperation(svc, op) ? '<span class="badge badge-neutral">External provider</span>' : ""}
+              \${services.length > 1 ? \`<div class="muted">\${esc(svc.providerNamespace)} · \${esc(svc.apiVersion)}\${svc.dashboard?.runId ? " · " + esc(svc.dashboard.runId) : ""}</div>\` : ""}
             </td>
-            <td>
-              <span class="verb verb-\${esc(op.method)}">\${esc(op.method)}</span>
-              <span class="route-code">\${esc(op.pathTemplate)}</span>
-            </td>
+            <td>\${details ? \`<span class="operation-details-summary" title="\${esc(details)}">\${esc(details)}</span>\` : '<span class="muted">-</span>'}</td>
+            <td><span class="verb verb-\${esc(op.method)}">\${esc(op.method)}</span></td>
+            <td><code class="route-code operation-route" title="\${esc(op.pathTemplate)}"><bdi dir="ltr">\${op.pathTemplate.split(/(\\{[^{}]+\\})/g).map((part, i) =>
+              i % 2 ? \`<span class="route-parameter">\${esc(part)}</span>\` : esc(part)
+            ).join("")}</bdi></code></td>
             <td>\${sourceCell}</td>
-            <td>\${esc(op.phase)} \${lroBadge}</td>
-            <td>
-              \${statusBadgeHtml(op.status)}
-              \${op.lastHttpStatus ? \`<span class="muted">HTTP \${Number(op.lastHttpStatus)}</span>\` : ""}
-            </td>
-            <td class="param-bar-cell">
-              <div><strong>\${Number(op.parameterStats.exercised) || 0}/\${Number(op.parameterStats.total) || 0}</strong> (\${clampPct(op.parameterStats.percent)}%)</div>
-              <div class="progress-track">
-                <div class="progress-fill" style="width: \${clampPct(op.parameterStats.percent)}%"></div>
-              </div>
-            </td>
-            <td>\${op.discrepancyCount > 0 ? \`<span class="badge badge-warning">\${Number(op.discrepancyCount)}</span>\` : '<span class="muted">0</span>'}</td>
           </tr>
         \`;
       })
@@ -527,120 +600,70 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     });
   }
 
-  function renderParametersTable(services, metrics) {
-    document.getElementById("paramsTabCount").textContent = \`\${clampPct(metrics.paramPct)}%\`;
+  function scenarioStatusBadge(status) {
+    const tone = status === "Failed" ? "blocking" : status === "Passed" ? "passed"
+      : status === "Passed with mismatches" ? "warning" : "neutral";
+    return \`<span class="badge badge-\${tone}">\${esc(status)}</span>\`;
+  }
 
-    const locCards = document.getElementById("paramLocationCards");
-    locCards.innerHTML = ["path", "query", "header", "body"]
-      .map((loc) => {
-        const item = metrics.byLocation[loc];
-        const p = pct(item.exercised, item.total);
-        return \`
-          <div class="mini-metric">
-            <div class="mini-metric-label">\${esc(loc)} Parameters</div>
-            <div class="mini-metric-val">\${item.exercised} / \${item.total} (\${clampPct(p)}%)</div>
-          </div>
-        \`;
-      })
-      .join("");
+  const scenarioOpenState = new WeakMap();
 
-    const locFilter = document.getElementById("paramLocationFilter").value;
-    const stateFilter = document.getElementById("paramStateFilter").value;
-    const search = document.getElementById("opSearchInput").value.trim().toLowerCase();
+  function scenarioStepsHtml(svc, steps) {
+    return \`<ol>\${steps.map(({ step, external }) => \`<li\${step.dependencyAction || external ? ' class="external-operation"' : ""}>
+      \${step.operationId ? \`<button type="button" class="op-link-btn"
+        data-scenario-service="\${esc(svc.serviceId)}" data-scenario-operation="\${esc(step.operationId)}"
+        \${step.probe !== undefined ? \`data-scenario-probe="\${esc(step.probe)}"\` : ""}><strong>\${esc(step.operationId)}</strong></button>\`
+        : \`<strong>\${esc(step.dependencyAction)}</strong>\`}
+      \${step.dependencyAction ? '<span class="badge badge-neutral">Dependency</span>'
+        : external ? '<span class="badge badge-neutral">External provider</span>' : ""}
+      \${scenarioStatusBadge(step.status)}
+      \${step.httpStatus !== undefined ? \`<span class="muted">HTTP \${esc(step.httpStatus)}</span>\` : ""}
+      <p>\${esc(step.expectation)}</p>
+      \${step.note ? \`<p class="muted">\${esc(step.note)}</p>\` : ""}
+    </li>\`).join("")}</ol>\`;
+  }
 
-    const items = [];
-    for (const svc of services) {
-      for (const op of svc.operations) {
-        for (const param of op.parameters) {
-          if (locFilter !== "all" && param.in !== locFilter) continue;
-          if (stateFilter === "untested" && param.exercised) continue;
-          if (stateFilter === "exercised" && !param.exercised) continue;
-          if (stateFilter === "required" && !param.required) continue;
-          if (stateFilter === "optional" && param.required) continue;
-          if (search) {
-            const hay =
-              \`\${svc.providerNamespace} \${op.operationId} \${param.name} \${param.type}\`.toLowerCase();
-            if (!hay.includes(search)) continue;
-          }
-          items.push({ svc, op, param });
-        }
-      }
-    }
+  function getScenarioSteps(svc, scenario) {
+    return scenario.steps.map((step) => ({
+      step,
+      external: isCrossProviderOperation(svc, svc.operations.find((op) => op.operationId === step.operationId)),
+    }));
+  }
 
-    const tbody = document.getElementById("parametersTableBody");
-    const pageMeta = paginateItems(items, "parameters");
-    renderPaginationBar("parametersPagination", "parameters", pageMeta, () => {
-      const scoped = getScopedServices();
-      renderParametersTable(scoped, computeScopeMetrics(scoped));
-    });
-    if (items.length === 0) {
-      tbody.innerHTML =
-        '<tr><td colspan="8" class="muted">No parameters match the active filters.</td></tr>';
-      return;
-    }
-
-    tbody.innerHTML = pageMeta.pageItems
-      .map(
-        ({ svc, op, param }) => \`
-          <tr class="clickable-row" data-svc="\${esc(svc.serviceId)}" data-op="\${esc(op.operationId)}">
-            <td>\${esc(svc.providerNamespace.replace(/^Microsoft\\./, ""))}</td>
-            <td><button type="button" class="op-link-btn" data-open-svc="\${esc(svc.serviceId)}" data-open-op="\${esc(op.operationId)}"><code>\${esc(op.operationId)}</code></button></td>
-            <td><strong><code>\${esc(param.name)}</code></strong></td>
-            <td><span class="badge badge-neutral">\${esc(param.in)}</span></td>
-            <td>\${param.required ? "<strong>Required</strong>" : '<span class="muted">Optional</span>'}</td>
-            <td><code>\${esc(param.type)}</code></td>
-            <td>
-              \${
-                param.exercised
-                  ? '<span class="badge badge-passed">✓ Exercised</span>'
-                  : '<span class="badge badge-mismatch">○ Untested</span>'
-              }
-            </td>
-            <td><code>\${esc(param.sampleValue ?? "-")}</code></td>
-          </tr>
-        \`,
-      )
-      .join("");
-
-    tbody.querySelectorAll("[data-open-op]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        openOperationDrawer(
-          btn.getAttribute("data-open-svc"),
-          btn.getAttribute("data-open-op"),
-          btn,
-        );
-      });
-    });
-
-    tbody.querySelectorAll("tr.clickable-row").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        const rowBtn = tr.querySelector("[data-open-op]");
-        openOperationDrawer(tr.getAttribute("data-svc"), tr.getAttribute("data-op"), rowBtn);
-      });
+  function renderScenarios(services) {
+    const entries = services.flatMap((svc) => (svc.scenarios ?? []).map((scenario) => ({ svc, scenario })));
+    document.getElementById("scenariosTabCount").textContent = String(entries.length);
+    const list = document.getElementById("scenarioList");
+    list.innerHTML = entries.map(({ svc, scenario }) => {
+      const steps = getScenarioSteps(svc, scenario);
+      const externalOnly = steps.length > 0 && steps.every(({ step, external }) => step.dependencyAction || external);
+      const tag = steps.every(({ step }) => step.dependencyAction) ? "Dependency only"
+        : steps.every(({ external }) => external) ? "External only" : "Dependencies / external";
+      const open = scenarioOpenState.get(scenario) ?? !externalOnly;
+      return \`<details class="scenario-card\${externalOnly ? " external-operation" : ""}"\${open ? " open" : ""}>
+        <summary><strong>\${esc(scenario.name)}</strong>
+          \${externalOnly ? \`<span class="badge badge-neutral">\${tag}</span>\` : ""}
+          \${scenarioStatusBadge(scenario.status)}</summary>
+        \${services.length > 1 ? \`<p class="muted">\${esc(svc.providerNamespace)} · \${esc(svc.apiVersion)} · \${esc(svc.dashboard?.runId || "Run ID not recorded")}</p>\` : ""}
+        \${scenarioStepsHtml(svc, steps)}
+      </details>\`;
+    }).join("") || '<p class="muted">No scenario checks were recorded for the selected runs.</p>';
+    list.querySelectorAll(".scenario-card").forEach((card, index) => {
+      card.addEventListener("toggle", () => scenarioOpenState.set(entries[index].scenario, card.open));
     });
   }
 
-  function populateDiscrepancyRuleOptions(services) {
-    const catSelect = document.getElementById("discCategoryFilter");
-    if (catSelect) {
-      const prevCat = catSelect.value;
-      const presentCats = new Set(API_QUALITY_CATEGORY_ORDER);
-      for (const s of services) {
-        for (const d of s.discrepancies) {
-          if (d.category) presentCats.add(d.category);
-        }
-      }
-      catSelect.innerHTML =
-        '<option value="all">All API Quality Categories</option>' +
-        [...presentCats]
-          .map((c) => \`<option value="\${esc(c)}">\${esc(c)}</option>\`)
-          .join("");
-      if ([...presentCats].includes(prevCat)) {
-        catSelect.value = prevCat;
-      }
-    }
+  function scenarioTags(service, operationId) {
+    return (service?.scenarios ?? []).flatMap((scenario, index) =>
+      scenario.steps.some((step) => step.operationId === operationId)
+        ? [\`<span class="source-ref-pill"><button type="button" class="source-ref-switch"
+            data-open-scenario="\${index}" data-scenario-service="\${esc(service.serviceId)}">
+            <span class="source-ref-role">Scenario</span><span>\${esc(scenario.name)}</span>
+          </button></span>\`]
+        : []).join("");
+  }
 
+  function populateDiscrepancyRuleOptions(services) {
     const select = document.getElementById("discRuleFilter");
     const prev = select.value;
     const rules = new Set();
@@ -684,11 +707,8 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     return idx >= 0 ? idx : 0;
   }
 
-  function renderSourceRefChipsHtml(d, groupId, activeIdx) {
+  function renderSourceRefChipsHtml(d, groupId, activeIdx, service, linkOperation = false) {
     const refs = getNormalizedSourceRefs(d);
-    if (refs.length === 0) {
-      return "";
-    }
     const roleLabelMap = {
       definition: "Type Definition",
       property: "Property",
@@ -706,18 +726,24 @@ export const REPORT_PORTAL_APP_JS = `(function () {
         const hasSnippet = Boolean(
           ref.snippet && Array.isArray(ref.snippet.lines) && ref.snippet.lines.length > 0,
         );
-        const switchHtml = hasSnippet
-          ? \`<button type="button" class="source-ref-switch" data-snippet-group="\${esc(groupId)}" data-snippet-idx="\${idx}" aria-pressed="\${isActive ? "true" : "false"}" title="Display \${esc(roleLabel)} TypeSpec snippet"><span class="source-ref-role">\${esc(roleLabel)}</span><code>\${esc(ref.symbol || d.operationId)}</code></button>\`
-          : \`<span class="source-ref-label"><span class="source-ref-role">\${esc(roleLabel)}</span><code>\${esc(ref.symbol || d.operationId)}</code></span>\`;
+        const label = \`<span class="source-ref-role">\${esc(roleLabel)}</span><code>\${esc(ref.symbol || d.operationId)}</code>\`;
+        const opensOperation = role === "operation" && linkOperation;
+        const snippetButton = hasSnippet && !opensOperation
+          ? \`<button type="button" class="source-ref-switch" data-snippet-group="\${esc(groupId)}" data-snippet-idx="\${idx}" aria-pressed="\${isActive ? "true" : "false"}" title="Display \${esc(roleLabel)} TypeSpec snippet">\${label}</button>\`
+          : "";
+        const switchHtml = opensOperation
+          ? \`<button type="button" class="source-ref-switch" data-disc-open-svc="\${esc(d.serviceId)}" data-disc-open-op="\${esc(d.operationId)}" title="Open operation details">\${label}</button>\`
+          : snippetButton || \`<span class="source-ref-label">\${label}</span>\`;
         const fileLinkHtml = ref.sourceLabel
           ? url
             ? \`<a class="source-ref-file-link" href="\${esc(url)}" target="_blank" rel="noopener noreferrer" title="Open \${esc(ref.sourceLabel)} on GitHub">\${esc(ref.sourceLabel)} ↗</a>\`
             : \`<span class="source-ref-file-label">\${esc(ref.sourceLabel)}</span>\`
           : "";
-        return \`<span class="source-ref-pill role-\${esc(role)}\${isActive ? " active" : ""}">\${switchHtml}\${fileLinkHtml}</span>\`;
+        return \`<span class="source-ref-pill role-\${esc(role)}\${isActive && !opensOperation ? " active" : ""}">\${switchHtml}\${fileLinkHtml}</span>\`;
       })
       .join("");
-    return \`<div class="source-refs-row">\${chipsHtml}</div>\`;
+    const tags = chipsHtml + scenarioTags(service, d.operationId);
+    return tags ? \`<div class="source-refs-row">\${tags}</div>\` : "";
   }
 
   function renderSnippetInnerHtml(snippet) {
@@ -1051,36 +1077,53 @@ export const REPORT_PORTAL_APP_JS = `(function () {
       .join("");
   }
 
+  function renderAiReview(review) {
+    const labels = new Map([
+      ["confirmed", "Confirmed"],
+      ["expected behavior", "Expected behavior"],
+      ["needs investigation", "Needs investigation"],
+    ]);
+    const disposition = labels.get(review?.disposition);
+    const source = safeHttpsUrl(review?.sourceUrl);
+    return \`<section class="disc-ai-review" aria-label="AI review">
+      <div><strong>AI review</strong> <span class="badge badge-neutral">\${esc(disposition ?? "Not yet reviewed")}</span></div>
+      \${disposition ? \`<p>\${esc(review.rationale)}</p>
+        \${review.nextStep ? \`<p><strong>Suggested next step:</strong> \${esc(review.nextStep)}</p>\` : ""}
+        \${source ? \`<a href="\${esc(source)}" target="_blank" rel="noopener noreferrer">Review source ↗</a>\` : ""}\` : ""}
+    </section>\`;
+  }
+
   function renderDiscrepancies(services) {
     const catSelect = document.getElementById("discCategoryFilter");
-    const categoryFilter = catSelect ? catSelect.value : "all";
+    const previousCategory = catSelect.value;
     const ruleFilter = document.getElementById("discRuleFilter").value;
     const sevFilter = document.getElementById("discSeverityFilter").value;
 
-    const catCounts = {};
-    for (const c of API_QUALITY_CATEGORY_ORDER) {
-      catCounts[c] = 0;
-    }
-
-    const list = [];
+    const catCounts = new Map(API_QUALITY_CATEGORY_ORDER.map((category) => [category, 0]));
+    const matches = [];
     for (const s of services) {
       for (const d of s.discrepancies) {
         const cat = d.category || "Inconsistency Between API Behavior and API Spec";
-        if (ruleFilter === "all" || d.ruleId === ruleFilter) {
-          if (sevFilter === "all" || d.severity === sevFilter) {
-            catCounts[cat] = (catCounts[cat] || 0) + 1;
-          }
-        }
-        if (categoryFilter !== "all" && cat !== categoryFilter) continue;
         if (ruleFilter !== "all" && d.ruleId !== ruleFilter) continue;
         if (sevFilter !== "all" && d.severity !== sevFilter) continue;
-        list.push(d);
+        catCounts.set(cat, (catCounts.get(cat) ?? 0) + 1);
+        matches.push({ category: cat, discrepancy: d });
       }
     }
 
+    const categories = [...catCounts].filter(([, count]) => count > 0);
+    const categoryFilter = catCounts.get(previousCategory) > 0 ? previousCategory : "all";
+    catSelect.innerHTML = '<option value="all">All API Quality Categories</option>' +
+      categories.map(([category]) => \`<option value="\${esc(category)}">\${esc(category)}</option>\`).join("");
+    catSelect.value = categoryFilter;
+    const list = matches
+      .filter(({ category }) => categoryFilter === "all" || category === categoryFilter)
+      .map(({ discrepancy }) => discrepancy);
+
     const catCardsEl = document.getElementById("discCategoryCards");
     if (catCardsEl) {
-      catCardsEl.innerHTML = Object.entries(catCounts)
+      catCardsEl.classList.toggle("hidden", categories.length === 0);
+      catCardsEl.innerHTML = categories
         .map(([catName, count]) => {
           const isActive = categoryFilter === catName;
           return \`
@@ -1121,6 +1164,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     }
 
     const snippetGroupMap = new Map();
+    const serviceById = new Map(services.map((service) => [service.serviceId, service]));
     container.innerHTML = pageMeta.pageItems
       .map((d, idx) => {
         const groupId = \`disc-page-\${pageMeta.page}-\${idx}\`;
@@ -1131,7 +1175,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
         const catBadge = d.category
           ? \`<span class="badge badge-category">\${esc(d.category)}</span>\`
           : "";
-        const sourceRefsHtml = renderSourceRefChipsHtml(d, groupId, defaultIdx);
+        const sourceRefsHtml = renderSourceRefChipsHtml(d, groupId, defaultIdx, serviceById.get(d.serviceId), true);
         const snippetHtml = renderTypeSpecSnippetHtml(d, groupId, defaultIdx);
         const isInconsistency = cat === "Inconsistency Between API Behavior and API Spec";
         const op = isInconsistency ? findOperationByIds(d.serviceId, d.operationId) : null;
@@ -1186,7 +1230,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
           <article class="disc-card \${esc(d.severity)}">
             <div class="disc-header">
               <div>
-                <span class="badge badge-\${esc(d.severity)}">\${esc(String(d.severity).toUpperCase())}</span>
+                <span class="badge badge-\${esc(d.severity)}">\${d.severity === "blocking" ? "ERROR" : esc(String(d.severity).toUpperCase())}</span>
                 \${catBadge}
                 <strong><code>\${esc(d.ruleId)}</code></strong> —
                 <button type="button" class="op-link-btn" data-disc-open-svc="\${esc(d.serviceId)}" data-disc-open-op="\${esc(d.operationId)}" title="Inspect live wire exchanges and example"><code>\${esc(d.operationId)}</code></button>
@@ -1203,6 +1247,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
               </div>
               \${liveBoxHtml}
             </div>
+            \${renderAiReview(d.aiReview)}
           </article>
         \`;
       })
@@ -1305,19 +1350,28 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     return [...drawer.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
   }
 
-  function openOperationDrawer(serviceId, operationId, triggerEl) {
+  function openOperationDrawer(serviceId, operationId, triggerEl, findingIndex, probeSequence) {
     const svc = state.bundle.services.find((s) => s.serviceId === serviceId);
     const op = svc?.operations.find((o) => o.operationId === operationId);
     if (!svc || !op) return;
-    if (triggerEl && typeof triggerEl.focus === "function") {
-      state.lastDrawerTrigger = triggerEl;
-    }
+    rememberDrawerView(triggerEl);
 
     document.getElementById("drawerServiceLabel").textContent =
       \`\${svc.providerNamespace} (\${svc.apiVersion})\`;
     document.getElementById("drawerOpTitle").textContent = op.operationId;
 
-    const opDiscrepancies = svc.discrepancies.filter((d) => d.operationId === op.operationId);
+    const jsonBlock = (value) => \`<pre class="code-pre">\${esc(JSON.stringify(value ?? null, null, 2))}</pre>\`;
+    const payloads = getRequestPayloads(op);
+    const payloadHtml = payloads.length
+      ? payloads.map(({ name, parameters, responses, fromExample, succeeded, sequence }) =>
+          \`<details class="drawer-evidence"\${sequence !== undefined && sequence === probeSequence ? ' open data-selected-probe="true"' : ""}><summary>\${esc(name)}\${fromExample ? " · From generated example" : succeeded === false ? " · Probe failed" : ""}</summary>
+            <div class="payload-pair"><div><strong>Request parameters and body</strong>\${jsonBlock(parameters)}</div>
+              <div><strong>\${fromExample ? "Responses" : "Initial and last observed responses"}</strong>\${jsonBlock(responses)}</div></div></details>\`
+        ).join("")
+      : '<p class="muted">No sanitized request and response payloads are available.</p>';
+
+    const opDiscrepancies = svc.discrepancies.filter((d, index) =>
+      d.operationId === op.operationId && (findingIndex === undefined || index === findingIndex));
     const wireHtml =
       Array.isArray(op.wireSteps) && op.wireSteps.length > 0
         ? \`
@@ -1353,10 +1407,15 @@ export const REPORT_PORTAL_APP_JS = `(function () {
         \`
         : "";
 
+    const exampleEntries = getOperationExamples(op).filter((entry) => entry.label !== "Generated from live response");
     const exampleHtml =
-      op.examples.length > 0
-        ? op.examples
-            .map((ex) => {
+      exampleEntries.map(({ name, file, label, content }) => \`
+        <details class="drawer-evidence"><summary>\${esc(name)} · \${esc(label)}</summary>
+          \${file ? \`<p><code>\${esc(file)}</code></p>\` : ""}
+          \${content ? jsonBlock(content) : ""}
+        </details>\`
+      ).join("") + (op.examples.length > 0
+        ? op.examples.map((ex) => {
               const obsCodes =
                 Array.isArray(ex.observedStatusCodes) && ex.observedStatusCodes.length > 0
                   ? ex.observedStatusCodes.join(", ")
@@ -1373,18 +1432,19 @@ export const REPORT_PORTAL_APP_JS = `(function () {
                     ? \`<span class="badge badge-passed">OAV-Complete [\${esc(obsCodes)}]</span>\`
                     : "";
               return \`
-                <h4>Sanitized Live Example: <code>\${esc(ex.name)}.json</code> \${oavBadge}</h4>
-                <pre class="code-pre">\${esc(JSON.stringify(ex.content, null, 2))}</pre>
+                <details class="drawer-evidence"><summary>Generated from live response: <code>\${esc(ex.name)}.json</code> \${oavBadge}</summary>
+                  \${jsonBlock(ex.content)}
+                </details>
               \`;
             })
             .join("")
-        : '<p class="muted">No positive 2xx live example recorded for this operation.</p>';
+        : exampleEntries.length ? "" : '<p class="muted">No examples available for this operation.</p>');
 
     const drawerSnippetGroupMap = new Map();
     const discHtml =
       opDiscrepancies.length > 0
         ? \`
-          <h4>Detected Discrepancies (\${opDiscrepancies.length})</h4>
+          <h4>\${findingIndex === undefined ? \`Detected Discrepancies (\${opDiscrepancies.length})\` : "Selected discrepancy"}</h4>
           \${opDiscrepancies
             .map((d, idx) => {
               const groupId = \`drawer-disc-\${idx}\`;
@@ -1395,9 +1455,10 @@ export const REPORT_PORTAL_APP_JS = `(function () {
               <div class="disc-card \${esc(d.severity)}" style="margin-bottom:10px">
                 \${d.category ? \`<span class="badge badge-category">\${esc(d.category)}</span> \` : ""}
                 <strong><code>\${esc(d.ruleId)}</code></strong>: \${esc(d.summary)}
-                \${renderSourceRefChipsHtml(d, groupId, defaultIdx)}
+                \${renderSourceRefChipsHtml(d, groupId, defaultIdx, svc)}
                 \${renderTypeSpecSnippetHtml(d, groupId, defaultIdx)}
                 <div class="muted" style="margin-top:6px">Live: \${esc(d.actualWireBehavior)}</div>
+                \${renderAiReview(d.aiReview)}
               </div>
             \`;
             })
@@ -1416,11 +1477,6 @@ export const REPORT_PORTAL_APP_JS = `(function () {
           <div class="mini-metric-val">\${statusBadgeHtml(op.status)} \${op.lastHttpStatus ? \`HTTP \${Number(op.lastHttpStatus)}\` : ""}</div>
         </div>
         <div class="mini-metric">
-          <div class="mini-metric-label">Parameter Coverage</div>
-          <div class="mini-metric-val">\${Number(op.parameterStats.exercised) || 0}/\${Number(op.parameterStats.total) || 0} (\${clampPct(op.parameterStats.percent)}%)</div>
-          <div class="mini-metric-sub">Req \${clampPct(op.parameterStats.requiredPercent)}% · Opt \${clampPct(op.parameterStats.optionalPercent)}%</div>
-        </div>
-        <div class="mini-metric">
           <div class="mini-metric-label">Wire LRO State</div>
           <div class="mini-metric-val">\${op.observedLro?.detected ? \`\${Number(op.observedLro.pollCount) || 0} polls\` : "Sync"}</div>
           <div class="mini-metric-sub">\${esc(op.observedLro?.pollingHeaderUsed || op.phase)}</div>
@@ -1429,57 +1485,66 @@ export const REPORT_PORTAL_APP_JS = `(function () {
       \${op.blockerReason ? \`<div class="disc-card blocking" style="margin-bottom:14px"><strong>Blocker:</strong> \${esc(op.blockerReason)}</div>\` : ""}
       \${discHtml}
       \${wireHtml}
-      <h4>Parameters &amp; Request Body Properties (\${op.parameters.length})</h4>
-      <div class="table-wrap" style="margin-bottom:18px">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>In</th>
-              <th>Req</th>
-              <th>Type</th>
-              <th>State</th>
-              <th>Sample</th>
-            </tr>
-          </thead>
-          <tbody>
-            \${op.parameters
-              .map(
-                (p) => \`
-                <tr>
-                  <td><code>\${esc(p.name)}</code></td>
-                  <td>\${esc(p.in)}</td>
-                  <td>\${p.required ? "Yes" : "No"}</td>
-                  <td><code>\${esc(p.type)}</code></td>
-                  <td>\${p.exercised ? '<span class="badge badge-passed">✓</span>' : '<span class="badge badge-mismatch">○</span>'}</td>
-                  <td><code>\${esc(p.sampleValue ?? "-")}</code></td>
-                </tr>
-              \`,
-              )
-              .join("")}
-          </tbody>
-        </table>
-      </div>
+      <h4>Sanitized request and response payloads</h4>
+      \${payloadHtml}
+      <h4>Examples</h4>
       \${exampleHtml}
     \`;
 
     bindSourceRefSwitchers(document.getElementById("drawerBody"), drawerSnippetGroupMap);
+    showOperationDrawer();
+  }
 
-    setBackgroundInert(true);
-    document.getElementById("drawerBackdrop").classList.remove("hidden");
-    document.getElementById("detailDrawer").classList.remove("hidden");
-    const closeBtn = document.getElementById("closeDrawerBtn");
-    if (closeBtn && typeof closeBtn.focus === "function") {
-      closeBtn.focus();
+  function rememberDrawerView(trigger) {
+    const body = document.getElementById("drawerBody");
+    if (body.contains(trigger)) {
+      state.drawerHistory.push({
+        nodes: [...body.childNodes],
+        title: document.getElementById("drawerOpTitle").textContent,
+        service: document.getElementById("drawerServiceLabel").textContent,
+        scrollTop: body.scrollTop,
+        trigger,
+      });
+    } else {
+      state.lastDrawerTrigger = trigger;
+      state.drawerHistory.length = 0;
     }
   }
 
+  function openScenarioDrawer(serviceId, index, trigger) {
+    const svc = state.bundle.services.find((service) => service.serviceId === serviceId);
+    const scenario = svc?.scenarios?.[index];
+    if (!scenario) return;
+    rememberDrawerView(trigger);
+    document.getElementById("drawerServiceLabel").textContent = svc.providerNamespace + " (" + svc.apiVersion + ")";
+    document.getElementById("drawerOpTitle").textContent = scenario.name;
+    document.getElementById("drawerBody").innerHTML =
+      \`<section class="scenario-card">\${scenarioStatusBadge(scenario.status)}
+        \${scenarioStepsHtml(svc, getScenarioSteps(svc, scenario))}</section>\`;
+    showOperationDrawer();
+  }
+
+  function showOperationDrawer() {
+    setBackgroundInert(true);
+    document.body.classList.add("drawer-open");
+    document.getElementById("drawerBackdrop").classList.remove("hidden");
+    document.getElementById("detailDrawer").classList.remove("hidden");
+    document.getElementById("backDrawerBtn").classList.toggle("hidden", !state.drawerHistory.length);
+    const closeBtn = document.getElementById("closeDrawerBtn");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      closeBtn.focus({ preventScroll: true });
+    }
+    document.getElementById("drawerBody").scrollTop = 0;
+  }
+
   function closeDrawer() {
+    state.drawerHistory.length = 0;
     document.getElementById("drawerBackdrop").classList.add("hidden");
     document.getElementById("detailDrawer").classList.add("hidden");
     setBackgroundInert(false);
+    document.body.classList.remove("drawer-open");
     if (state.lastDrawerTrigger && typeof state.lastDrawerTrigger.focus === "function") {
-      state.lastDrawerTrigger.focus();
+      state.lastDrawerTrigger.focus({ preventScroll: true });
       state.lastDrawerTrigger = null;
     }
   }
@@ -1487,23 +1552,20 @@ export const REPORT_PORTAL_APP_JS = `(function () {
   function updateActiveTabVisibility() {
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-tab") === state.activeTab);
+      btn.setAttribute("aria-selected", String(btn.getAttribute("data-tab") === state.activeTab));
     });
+    document.getElementById("tab-overview").classList.toggle("hidden", state.activeTab !== "overview");
     document
       .getElementById("tab-operations")
       .classList.toggle("hidden", state.activeTab !== "operations");
     document
-      .getElementById("tab-parameters")
-      .classList.toggle("hidden", state.activeTab !== "parameters");
-    document
       .getElementById("tab-discrepancies")
       .classList.toggle("hidden", state.activeTab !== "discrepancies");
+    document.getElementById("tab-scenarios").classList.toggle("hidden", state.activeTab !== "scenarios");
 
     document
       .getElementById("operationsFilters")
-      .classList.toggle("hidden", state.activeTab === "discrepancies");
-    document
-      .getElementById("parametersFilters")
-      .classList.toggle("hidden", state.activeTab !== "parameters");
+      .classList.toggle("hidden", state.activeTab !== "operations");
     document
       .getElementById("discrepanciesFilters")
       .classList.toggle("hidden", state.activeTab !== "discrepancies");
@@ -1511,13 +1573,12 @@ export const REPORT_PORTAL_APP_JS = `(function () {
 
   function renderAll() {
     const scoped = getScopedServices();
-    const metrics = computeScopeMetrics(scoped);
     renderServicesGrid();
-    renderKpis(metrics);
+    renderOverview(scoped);
     populateDiscrepancyRuleOptions(scoped);
     renderOperationsTable(scoped);
-    renderParametersTable(scoped, metrics);
     renderDiscrepancies(scoped);
+    renderScenarios(scoped);
     updateActiveTabVisibility();
   }
 
@@ -1553,7 +1614,7 @@ export const REPORT_PORTAL_APP_JS = `(function () {
         .slice(
           0,
           19,
-        )} UTC · Click any operation row to inspect wire exchanges, parameters & sanitized live examples\`;
+        )} UTC · Click any operation row to inspect wire exchanges & sanitized live examples\`;
 
       document.getElementById("loadingState").classList.add("hidden");
       document.getElementById("dashboardContent").classList.remove("hidden");
@@ -1574,6 +1635,74 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     btn.addEventListener("click", () => {
       state.activeTab = btn.getAttribute("data-tab");
       updateActiveTabVisibility();
+      scrollToReportTabs();
+    });
+  });
+
+  function scrollToReportTabs() {
+    const tabs = document.querySelector(".tabs-bar");
+    if (tabs.getBoundingClientRect().top < 0) {
+      tabs.scrollIntoView({ block: "start" });
+    }
+  }
+
+  for (const id of ["discrepanciesList", "drawerBody", "scenarioList"]) {
+    document.getElementById(id).addEventListener("click", (event) => {
+      const button = event.target.closest("[data-open-scenario]");
+      if (button) {
+        openScenarioDrawer(button.dataset.scenarioService, Number(button.dataset.openScenario), button);
+        return;
+      }
+      const step = event.target.closest("[data-scenario-operation]");
+      if (step) openOperationDrawer(
+        step.dataset.scenarioService, step.dataset.scenarioOperation, step, undefined,
+        step.dataset.scenarioProbe === undefined ? undefined : Number(step.dataset.scenarioProbe),
+      );
+    });
+  }
+
+  function showFilteredDetails(tab, filter) {
+    if (tab === "operations") {
+      document.getElementById("opSearchInput").value = "";
+      document.getElementById("opMethodFilter").value = "all";
+      document.getElementById("opStatusFilter").value = filter;
+    } else {
+      document.getElementById("discCategoryFilter").value = "all";
+      document.getElementById("discRuleFilter").value = "all";
+      document.getElementById("discSeverityFilter").value = filter;
+    }
+    state.activeTab = tab;
+    resetPaginationPages(tab);
+    renderAll();
+    document.querySelector(\`.tab[data-tab="\${tab}"]\`).focus({ preventScroll: true });
+    scrollToReportTabs();
+  }
+
+  document.getElementById("overviewHighlights").addEventListener("click", (event) => {
+    const item = event.target.closest("[data-priority-operation]");
+    if (item) {
+      openOperationDrawer(
+        item.dataset.priorityService,
+        item.dataset.priorityOperation,
+        item,
+        item.dataset.priorityFinding === undefined ? undefined : Number(item.dataset.priorityFinding),
+      );
+      return;
+    }
+    const button = event.target.closest("[data-overview-tab]");
+    if (button) showFilteredDetails(button.dataset.overviewTab, button.dataset.overviewFilter);
+  });
+
+  const sortButtons = document.querySelectorAll("[data-op-sort]");
+  sortButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const key = button.dataset.opSort;
+      const descending = state.operationSort.key === key && !state.operationSort.descending;
+      state.operationSort = { key, descending };
+      sortButtons.forEach((other) => other.closest("th").removeAttribute("aria-sort"));
+      button.closest("th").setAttribute("aria-sort", descending ? "descending" : "ascending");
+      resetPaginationPages("operations");
+      renderOperationsTable(getScopedServices());
     });
   });
 
@@ -1581,8 +1710,6 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     "opSearchInput",
     "opStatusFilter",
     "opMethodFilter",
-    "paramLocationFilter",
-    "paramStateFilter",
     "discCategoryFilter",
     "discRuleFilter",
     "discSeverityFilter",
@@ -1597,6 +1724,17 @@ export const REPORT_PORTAL_APP_JS = `(function () {
     });
   }
 
+  document.getElementById("backDrawerBtn").addEventListener("click", () => {
+    const previous = state.drawerHistory.pop();
+    if (!previous) return;
+    const body = document.getElementById("drawerBody");
+    document.getElementById("drawerOpTitle").textContent = previous.title;
+    document.getElementById("drawerServiceLabel").textContent = previous.service;
+    body.replaceChildren(...previous.nodes);
+    document.getElementById("backDrawerBtn").classList.toggle("hidden", !state.drawerHistory.length);
+    body.scrollTop = previous.scrollTop;
+    previous.trigger.focus({ preventScroll: true });
+  });
   document.getElementById("closeDrawerBtn").addEventListener("click", closeDrawer);
   document.getElementById("drawerBackdrop").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (ev) => {

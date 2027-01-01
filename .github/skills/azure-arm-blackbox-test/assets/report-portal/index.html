@@ -13,10 +13,7 @@
           <div class="brand-badge">ARM</div>
           <div>
             <h1>ARM TypeSpec Live Blackbox Coverage</h1>
-            <p class="subtitle">
-              Wire-accurate service behavior validation, API &amp; parameter coverage, and sanitized
-              live TypeSpec examples
-            </p>
+            <p class="subtitle">Run outcomes, API findings, and sanitized live TypeSpec evidence</p>
           </div>
         </div>
         <div class="auth-area" id="envArea">
@@ -36,7 +33,7 @@
         <section class="section-block">
           <div class="section-header">
             <div>
-              <h2>Validated Management Services</h2>
+              <h2>Management API Runs</h2>
               <p class="muted" id="generatedAtLabel"></p>
             </div>
             <button class="btn btn-secondary hidden" id="selectAllServicesBtn" type="button">
@@ -46,38 +43,69 @@
           <div class="services-grid" id="servicesGrid"></div>
         </section>
 
-        <!-- 2. KPI Summary Cards (API Coverage + Parameter Coverage + Discrepancies) -->
-        <section class="kpi-grid" id="kpiGrid"></section>
-
-        <!-- 3. Primary Views: Coverage Details | Parameter Coverage | Discrepancies -->
         <section class="section-block">
           <div class="tabs-bar">
-            <div class="tabs" role="tablist">
-              <button class="tab active" data-tab="operations" type="button">
-                Coverage Details <span class="tab-count" id="opsTabCount">0</span>
+            <div class="tabs" role="tablist" aria-label="Report views">
+              <button
+                class="tab active"
+                data-tab="overview"
+                type="button"
+                role="tab"
+                aria-selected="true"
+              >
+                Quick review
               </button>
-              <button class="tab" data-tab="parameters" type="button">
-                Parameter Coverage <span class="tab-count" id="paramsTabCount">0%</span>
-              </button>
-              <button class="tab" data-tab="discrepancies" type="button">
+              <button
+                class="tab"
+                data-tab="discrepancies"
+                type="button"
+                role="tab"
+                aria-selected="false"
+              >
                 Discrepancies <span class="tab-count" id="discTabCount">0</span>
+              </button>
+              <button
+                class="tab"
+                data-tab="scenarios"
+                type="button"
+                role="tab"
+                aria-selected="false"
+              >
+                Scenarios <span class="tab-count" id="scenariosTabCount">0</span>
+              </button>
+              <button
+                class="tab"
+                data-tab="operations"
+                type="button"
+                role="tab"
+                aria-selected="false"
+              >
+                Operation details <span class="tab-count" id="opsTabCount">0</span>
               </button>
             </div>
 
-            <div class="filters" id="operationsFilters">
+            <div class="filters hidden" id="operationsFilters">
               <input
                 type="search"
                 id="opSearchInput"
                 class="input"
-                placeholder="Search operationId, route, or .tsp..."
+                placeholder="Search operations, routes, or details..."
               />
-              <select id="opStatusFilter" class="select">
-                <option value="all">All Statuses</option>
-                <option value="passed">Passed Clean</option>
-                <option value="passed_with_mismatch">Passed w/ Mismatch</option>
-                <option value="blocked">Blocked</option>
+              <select id="opStatusFilter" class="select" aria-label="Operation status">
+                <option value="all">All statuses</option>
+                <option value="passed-any">Passed</option>
                 <option value="failed_service_error">Failed</option>
-                <option value="pending">Pending / Untested</option>
+                <option value="not-run">Skipped / not run</option>
+                <option value="unresolved">Unresolved</option>
+                <optgroup label="Pass breakdown">
+                  <option value="passed">Passed clean</option>
+                  <option value="passed_with_mismatch">Passed with mismatch</option>
+                </optgroup>
+                <optgroup label="Not-run breakdown">
+                  <option value="blocked">Blocked</option>
+                  <option value="skipped">Explicitly skipped</option>
+                  <option value="pending">Pending / untested</option>
+                </optgroup>
               </select>
               <select id="opMethodFilter" class="select">
                 <option value="all">All Verbs</option>
@@ -86,23 +114,6 @@
                 <option value="PATCH">PATCH</option>
                 <option value="POST">POST</option>
                 <option value="DELETE">DELETE</option>
-              </select>
-            </div>
-
-            <div class="filters hidden" id="parametersFilters">
-              <select id="paramLocationFilter" class="select">
-                <option value="all">All Locations (path/query/header/body)</option>
-                <option value="path">path</option>
-                <option value="query">query</option>
-                <option value="header">header</option>
-                <option value="body">body property</option>
-              </select>
-              <select id="paramStateFilter" class="select">
-                <option value="all">Exercised &amp; Untested</option>
-                <option value="untested">Untested Only</option>
-                <option value="exercised">Exercised Only</option>
-                <option value="required">Required Only</option>
-                <option value="optional">Optional Only</option>
               </select>
             </div>
 
@@ -115,27 +126,55 @@
               </select>
               <select id="discSeverityFilter" class="select">
                 <option value="all">All Severities</option>
-                <option value="blocking">Blocking</option>
+                <option value="blocking">Error</option>
                 <option value="warning">Warning</option>
                 <option value="info">Info</option>
               </select>
             </div>
           </div>
 
-          <!-- Tab Panel 1: Operation Coverage Details -->
-          <div id="tab-operations" class="tab-panel">
-            <div class="table-wrap">
-              <table class="data-table">
+          <div id="tab-overview" class="tab-panel" role="tabpanel">
+            <section id="overviewHighlights" aria-label="Quick review"></section>
+          </div>
+          <div id="tab-discrepancies" class="tab-panel hidden" role="tabpanel">
+            <div class="disc-category-strip" id="discCategoryCards"></div>
+            <div id="discrepanciesList" class="disc-list"></div>
+            <nav
+              id="discrepanciesPagination"
+              class="pagination-bar hidden"
+              aria-label="Discrepancies pagination"
+            ></nav>
+          </div>
+          <div id="tab-scenarios" class="tab-panel hidden" role="tabpanel">
+            <div id="scenarioList" class="disc-list"></div>
+          </div>
+
+          <div id="tab-operations" class="tab-panel hidden" role="tabpanel">
+            <div
+              id="operationsViewport"
+              class="table-wrap"
+              tabindex="0"
+              role="region"
+              aria-label="Operation details table"
+            >
+              <table class="data-table operations-table">
                 <thead>
                   <tr>
-                    <th>Service</th>
-                    <th>Operation ID</th>
-                    <th>Verb &amp; Route</th>
-                    <th>TypeSpec</th>
-                    <th>Phase / LRO</th>
-                    <th>Status</th>
-                    <th>Param Coverage</th>
-                    <th>Issues</th>
+                    <th scope="col"><button type="button" data-op-sort="status">Status</button></th>
+                    <th scope="col">
+                      <button type="button" data-op-sort="discrepancyCount">Discrepancies</button>
+                    </th>
+                    <th scope="col">
+                      <button type="button" data-op-sort="operationId">Operation ID</button>
+                    </th>
+                    <th scope="col"><button type="button" data-op-sort="details">Details</button></th>
+                    <th scope="col"><button type="button" data-op-sort="method">Verb</button></th>
+                    <th scope="col">
+                      <button type="button" data-op-sort="pathTemplate">Route</button>
+                    </th>
+                    <th scope="col">
+                      <button type="button" data-op-sort="sourceLabel">TypeSpec</button>
+                    </th>
                   </tr>
                 </thead>
                 <tbody id="operationsTableBody"></tbody>
@@ -145,44 +184,6 @@
               id="operationsPagination"
               class="pagination-bar hidden"
               aria-label="Operations pagination"
-            ></nav>
-          </div>
-
-          <!-- Tab Panel 2: Parameter Coverage Breakdown -->
-          <div id="tab-parameters" class="tab-panel hidden">
-            <div class="param-summary-strip" id="paramLocationCards"></div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Service</th>
-                    <th>Operation ID</th>
-                    <th>Parameter / Body Property</th>
-                    <th>Location</th>
-                    <th>Required</th>
-                    <th>TypeSpec Type</th>
-                    <th>Coverage</th>
-                    <th>Sanitized Sample Value</th>
-                  </tr>
-                </thead>
-                <tbody id="parametersTableBody"></tbody>
-              </table>
-            </div>
-            <nav
-              id="parametersPagination"
-              class="pagination-bar hidden"
-              aria-label="Parameters pagination"
-            ></nav>
-          </div>
-
-          <!-- Tab Panel 3: Discrepancies -->
-          <div id="tab-discrepancies" class="tab-panel hidden">
-            <div class="disc-category-strip" id="discCategoryCards"></div>
-            <div id="discrepanciesList" class="disc-list"></div>
-            <nav
-              id="discrepanciesPagination"
-              class="pagination-bar hidden"
-              aria-label="Discrepancies pagination"
             ></nav>
           </div>
         </section>
@@ -204,7 +205,10 @@
           <span class="muted" id="drawerServiceLabel"></span>
           <h3 id="drawerOpTitle"></h3>
         </div>
-        <button id="closeDrawerBtn" class="btn btn-ghost-dark" type="button">Close ✕</button>
+        <div class="tag-row">
+          <button id="backDrawerBtn" class="btn btn-ghost-dark hidden" type="button">Back</button>
+          <button id="closeDrawerBtn" class="btn btn-ghost-dark" type="button">Close ✕</button>
+        </div>
       </div>
       <div class="drawer-body" id="drawerBody"></div>
     </aside>

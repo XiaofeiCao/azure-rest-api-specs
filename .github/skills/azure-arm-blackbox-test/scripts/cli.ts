@@ -2,6 +2,8 @@
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { monitorCli } from "./run-monitor.ts";
 import { parseArgs } from "node:util";
 import * as v8 from "node:v8";
 import { executeOperationProbe, executeProbeBatch } from "./execute-probe.ts";
@@ -14,6 +16,17 @@ import {
 } from "./manage-rg.ts";
 import { discoverSpecInventory, partitionLedgerIntoShards } from "./plan-inventory.ts";
 import { buildSummaryReport } from "./render-report.ts";
+import { publishLatestReviewHtml, refreshReviewHtml } from "./render-html-report.ts";
+import { PROGRESS_DASHBOARD_FILE } from "./render-progress.ts";
+import { pathToFileURL } from "node:url";
+import {
+  createRunDirectory,
+  finalizeRunArtifacts,
+  initializeRunArtifacts,
+  loadScenarioReport,
+  updateRunProgress,
+  validateRunLocations,
+} from "./run-artifacts.ts";
 import type { ExternalDependencyKind, ProbeRequestInput } from "./types.ts";
 
 export async function runCli(argv: string[]): Promise<void> {
@@ -36,6 +49,8 @@ export async function runCli(argv: string[]): Promise<void> {
         "  mark-blocked       Record a live-verified Azure quota/feature/scope blocker for one or more pending operations",
         "  generate-examples  Generate sanitized real-life TypeSpec example JSON files and validate against TypeSpec",
         "  report             Render blackbox-report.json, blackbox-report.md, and interactive local report-html/index.html",
+        "  finalize           Persist a review bundle with reports, DAG, examples, and payload templates",
+        "  refresh-review     Update the run's dashboard, or export a separate HTML view with --output-dir",
       ].join("\n"),
     );
     return;
@@ -48,6 +63,8 @@ export async function runCli(argv: string[]): Promise<void> {
         spec: { type: "string" },
         "api-version": { type: "string" },
         "work-dir": { type: "string" },
+        "runs-dir": { type: "string" },
+        baseline: { type: "string" },
         "subscription-id": { type: "string" },
         location: { type: "string" },
         "arm-base-url": { type: "string" },
@@ -59,13 +76,24 @@ export async function runCli(argv: string[]): Promise<void> {
         reset: { type: "boolean", default: false },
       },
     });
-    if (!values.spec || !values["work-dir"]) {
-      throw new Error("discover requires --spec <path> and --work-dir <dir>");
+    if (!values.spec || (!values["work-dir"] && !values["runs-dir"])) {
+      throw new Error(
+        "discover requires --spec <path> and --work-dir <dir> and/or --runs-dir <root>",
+      );
     }
+    if (values["runs-dir"] && values.reset) {
+      throw new Error("--reset applies to an existing --work-dir, not --runs-dir");
+    }
+    if (values.baseline && !values["runs-dir"]) {
+      throw new Error("--baseline requires a fresh run allocated with --runs-dir");
+    }
+    const workDir = path.resolve(values["work-dir"] ?? createRunDirectory());
+    if (!workDir) throw new Error("Missing run directory");
+    if (values["runs-dir"]) validateRunLocations(values["runs-dir"], workDir);
     const ledger = await discoverSpecInventory({
       specPath: values.spec,
       apiVersion: values["api-version"],
-      workDir: values["work-dir"],
+      workDir,
       subscriptionId: values["subscription-id"],
       location: values.location,
       armBaseUrl: values["arm-base-url"],
@@ -81,10 +109,34 @@ export async function runCli(argv: string[]): Promise<void> {
       skipProviderRegistration: values["skip-provider-registration"],
       reset: values.reset,
     });
+    let reviewDir: string | undefined;
+    if (values["runs-dir"]) {
+      try {
+        reviewDir = await initializeRunArtifacts(
+          workDir,
+          ledger,
+          values.baseline,
+          values["runs-dir"],
+        );
+      } catch (error) {
+        throw new Error(
+          `Discovery artifacts failed; private work directory: ${workDir}. ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+    }
     console.log(
       JSON.stringify(
         {
           providerNamespace: ledger.providerNamespace,
+          workDir,
+          reviewDir,
+          ...(reviewDir
+            ? {
+                progressDashboardUrl: pathToFileURL(path.join(reviewDir, PROGRESS_DASHBOARD_FILE))
+                  .href,
+              }
+            : {}),
           apiVersion: ledger.apiVersion,
           availableApiVersions: ledger.availableApiVersions,
           typespecProjectDir: ledger.typespecProjectDir,
@@ -152,6 +204,7 @@ export async function runCli(argv: string[]): Promise<void> {
       shardDirs: values["shard-dir"],
       allowActiveShardRgs: values["allow-active-shard-rgs"],
     });
+    updateRunProgress(values["work-dir"], "Shard results were merged.");
     console.log(JSON.stringify(merged, null, 2));
     return;
   }
@@ -550,6 +603,7 @@ export async function runCli(argv: string[]): Promise<void> {
         }
       }
     });
+    updateRunProgress(values["work-dir"], "Operation dispositions were updated.");
     console.log(
       JSON.stringify(
         {
@@ -609,6 +663,7 @@ export async function runCli(argv: string[]): Promise<void> {
         "work-dir": { type: "string" },
         "extra-work-dir": { type: "string", multiple: true },
         "html-dir": { type: "string" },
+        "scenario-plan": { type: "string" },
         "no-html": { type: "boolean", default: false },
       },
     });
@@ -621,6 +676,9 @@ export async function runCli(argv: string[]): Promise<void> {
         emitHtml: !values["no-html"],
         extraWorkDirs: values["extra-work-dir"],
         htmlOutputDir: values["html-dir"],
+        scenarios: values["scenario-plan"]
+          ? loadScenarioReport(values["scenario-plan"], values["work-dir"]).scenarios
+          : undefined,
       },
     );
     console.log(
@@ -641,6 +699,49 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
+  if (subcommand === "refresh-review") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        "review-dir": { type: "string" },
+        "output-dir": { type: "string" },
+        "ai-review": { type: "string" },
+      },
+    });
+    if (!values["review-dir"]) {
+      throw new Error("refresh-review requires --review-dir <bundle>");
+    }
+    const result = values["output-dir"]
+      ? refreshReviewHtml(values["review-dir"], values["output-dir"], values["ai-review"])
+      : publishLatestReviewHtml(values["review-dir"], values["ai-review"]);
+    console.log(
+      JSON.stringify({ htmlDir: result.htmlDir, htmlIndexPath: result.htmlIndexPath }, null, 2),
+    );
+    return;
+  }
+
+  if (subcommand === "finalize") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        "work-dir": { type: "string" },
+        "runs-dir": { type: "string" },
+        "scenario-plan": { type: "string" },
+      },
+    });
+    if (!values["work-dir"]) {
+      throw new Error("finalize requires --work-dir <dir>");
+    }
+    console.log(
+      JSON.stringify(
+        await finalizeRunArtifacts(values["work-dir"], values["runs-dir"], values["scenario-plan"]),
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
   throw new Error(`Unknown command "${subcommand}". Run with --help for usage.`);
 }
 
@@ -651,27 +752,55 @@ const TYPESPEC_HEAVY_SUBCOMMANDS = new Set([
   "probe-batch",
   "generate-examples",
   "report",
+  "finalize",
 ]);
 
 if (import.meta.main) {
   const sub = process.argv[2] ?? "";
   const heapLimit = v8.getHeapStatistics().heap_size_limit;
-  if (
+  const monitored = ["probe", "probe-batch", "fixture", "rg"].includes(sub);
+  const execArgv =
+    TYPESPEC_HEAVY_SUBCOMMANDS.has(sub) && heapLimit < MIN_TYPESPEC_V8_HEAP_BYTES
+      ? [
+          ...process.execArgv.filter((arg) => !arg.startsWith("--max-old-space-size")),
+          "--max-old-space-size=8192",
+        ]
+      : process.execArgv;
+  if (monitored && process.env.__ARM_BBX_MONITORED !== "1") {
+    const args = process.argv.slice(2);
+    const endOptions = args.indexOf("--");
+    const options = endOptions < 0 ? args : args.slice(0, endOptions);
+    const workDirArg = options.findLastIndex(
+      (arg) => arg === "--work-dir" || arg.startsWith("--work-dir="),
+    );
+    const workDir =
+      workDirArg < 0
+        ? undefined
+        : options[workDirArg] === "--work-dir"
+          ? options[workDirArg + 1]
+          : options[workDirArg].slice("--work-dir=".length);
+    try {
+      process.exitCode = await monitorCli({
+        file: process.argv[1],
+        args,
+        execArgv,
+        workDir,
+        onSnapshot: workDir ? (status) => updateRunProgress(workDir, status) : undefined,
+      });
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  } else if (
+    !monitored &&
     TYPESPEC_HEAVY_SUBCOMMANDS.has(sub) &&
     heapLimit < MIN_TYPESPEC_V8_HEAP_BYTES &&
     process.env.__ARM_BBX_HEAP_ESCALATED !== "1"
   ) {
-    const filteredExecArgv = process.execArgv.filter(
-      (arg) => !arg.startsWith("--max-old-space-size"),
-    );
-    const child = spawnSync(
-      process.execPath,
-      [...filteredExecArgv, "--max-old-space-size=8192", ...process.argv.slice(1)],
-      {
-        stdio: "inherit",
-        env: { ...process.env, __ARM_BBX_HEAP_ESCALATED: "1" },
-      },
-    );
+    const child = spawnSync(process.execPath, [...execArgv, ...process.argv.slice(1)], {
+      stdio: "inherit",
+      env: { ...process.env, __ARM_BBX_HEAP_ESCALATED: "1" },
+    });
     if (child.error) {
       console.error(child.error.message);
       process.exitCode = 1;
@@ -679,9 +808,10 @@ if (import.meta.main) {
       process.exitCode = child.status ?? 1;
     }
   } else {
-    runCli(process.argv.slice(2)).catch((err: unknown) => {
+    await runCli(process.argv.slice(2)).catch((err: unknown) => {
       console.error(err instanceof Error ? err.message : String(err));
       process.exitCode = 1;
     });
+    if (monitored && process.connected) process.disconnect?.();
   }
 }

@@ -1,4 +1,21 @@
-import type { SecretCycleRule, SecretStringConstraint } from "./types.ts";
+import type {
+  CoverageLedger,
+  OperationContract,
+  SecretCycleRule,
+  SecretStringConstraint,
+} from "./types.ts";
+
+export function getOperationSecretPropertyPaths(
+  contract?: Pick<OperationContract, "pathTemplate" | "secretProperties">,
+): string[] {
+  const properties = contract?.secretProperties ?? [];
+  // The Key Vault ARM secret model documents value as write-only but does not mark it @secret.
+  return /\/providers\/Microsoft\.KeyVault\/vaults\/[^/]+\/secrets(?:\/|$)/i.test(
+    contract?.pathTemplate ?? "",
+  )
+    ? [...properties, "properties.value", "value[].properties.value"]
+    : properties;
+}
 
 const PLACEHOLDER_SUBSCRIPTION_ID = "00000000-0000-0000-0000-000000000000";
 const PLACEHOLDER_TENANT_ID = "11111111-1111-1111-1111-111111111111";
@@ -31,6 +48,28 @@ export interface SanitizeContext {
   secretCycleRules?: SecretCycleRule[];
   secretConstraints?: Record<string, SecretStringConstraint>;
   maxSecretCycleVariants?: number;
+}
+
+export function buildOperationSanitizeContext(
+  ledger: CoverageLedger,
+  contract?: OperationContract,
+): SanitizeContext {
+  return {
+    subscriptionId: ledger.subscriptionId,
+    disposableRgName: ledger.disposableResourceGroup?.name,
+    armBaseUrl: ledger.armBaseUrl,
+    allowedArmOrigins: ledger.allowedArmOrigins,
+    extraSecretPropertyPaths: getOperationSecretPropertyPaths(contract),
+    secretQueryParamNames: contract?.parameters
+      .filter((p) => p.in === "query" && p.secretCandidate)
+      .map((p) => p.name),
+    secretPathTemplate: contract?.pathTemplate,
+    secretPathSlotNames: contract?.parameters
+      .filter((p) => p.in === "path" && p.secretCandidate)
+      .map((p) => p.name),
+    secretCycleRules: contract?.secretCycleRules,
+    secretConstraints: contract?.secretConstraints,
+  };
 }
 
 const DEFAULT_MAX_SECRET_CYCLE_VARIANTS = 2048;

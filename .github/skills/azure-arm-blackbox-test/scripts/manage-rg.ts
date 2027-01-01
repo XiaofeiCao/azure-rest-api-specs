@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { waitWithProgress } from "./run-monitor.ts";
 import {
   extractProvisioningState,
   isFailedOrCanceledState,
@@ -381,7 +381,7 @@ export async function deleteDisposableResourceGroup(options: {
     };
 
     for (let i = 0; i < maxAttempts; i++) {
-      await delay(pollIntervalMs);
+      await waitWithProgress(pollIntervalMs);
       const refreshedToken = getArmBearerToken({
         explicitToken: options.bearerToken,
         subscriptionId: ledger.subscriptionId,
@@ -540,7 +540,7 @@ async function putArmFixtureAndWait(options: {
     for (let i = 0; i < maxAttempts; i++) {
       const waitMs = parseRetryAfterMs(lastWaitHeaders, pollIntervalMs);
       if (waitMs > 0) {
-        await delay(waitMs);
+        await waitWithProgress(waitMs);
       }
       const activeToken = options.refreshBearerToken
         ? options.refreshBearerToken()
@@ -761,6 +761,7 @@ export async function provisionExternalFixture(options: {
               name: "default",
               properties: {
                 addressPrefix: "10.42.1.0/24",
+                defaultOutboundAccess: false,
                 privateEndpointNetworkPolicies: "Disabled",
               },
             },

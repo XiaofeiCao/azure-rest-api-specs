@@ -11,7 +11,11 @@ import {
   loadLedger,
   saveLedger,
 } from "./ledger-store.ts";
-import { sanitizePayload, type SanitizeContext } from "./sanitize-example.ts";
+import {
+  buildOperationSanitizeContext,
+  sanitizePayload,
+  type SanitizeContext,
+} from "./sanitize-example.ts";
 import { loadProjectedTypeSpecService } from "./typespec-loader.ts";
 import { validateExampleAgainstTypeSpec } from "./typespec-validator.ts";
 import type {
@@ -94,7 +98,7 @@ function extractPathParametersFromUrl(
   return extracted;
 }
 
-function sanitizeResponseBodyForStatus(
+export function sanitizeResponseBodyForStatus(
   contract: OperationContract,
   statusCode: string,
   body: unknown,
@@ -285,16 +289,11 @@ export function evaluateExampleOavCompleteness(
   };
 }
 
-export function buildXMsExampleFromTrace(
+export function buildSanitizedRequestParameters(
   contract: OperationContract,
-  trace: ProbeTrace,
+  initial: WireHttpExchange,
   sanitizeCtx: SanitizeContext,
-): XMsExampleDocument {
-  const initial: WireHttpExchange | undefined = trace.exchanges[0];
-  if (!initial) {
-    throw new Error(`Trace for ${contract.operationId} contains no HTTP exchanges.`);
-  }
-
+): Record<string, unknown> {
   const parsedUrl = new URL(initial.request.url);
   const rawPathParams = extractPathParametersFromUrl(
     contract.pathTemplate,
@@ -318,9 +317,14 @@ export function buildXMsExampleFromTrace(
       if (queryVal !== null) {
         parameters[paramSpec.name] = sanitizePayload(queryVal, sanitizeCtx, paramSpec.name);
       }
-    } else if (paramSpec.in === "header") {
+    } else if (
+      paramSpec.in === "header" &&
+      !["authorization", "proxy-authorization", "cookie", "set-cookie"].includes(
+        paramSpec.name.toLowerCase(),
+      )
+    ) {
       const headerVal = findHeaderCaseInsensitive(initial.request.headers, paramSpec.name);
-      if (headerVal !== undefined && paramSpec.name.toLowerCase() !== "authorization") {
+      if (headerVal !== undefined) {
         parameters[paramSpec.name] = sanitizePayload(headerVal, sanitizeCtx, paramSpec.name);
       }
     } else if (paramSpec.in === "body" && initial.request.body !== undefined) {
@@ -338,8 +342,26 @@ export function buildXMsExampleFromTrace(
 
   // Ensure api-version is always populated when present on URL.
   if (parameters["api-version"] === undefined && parsedUrl.searchParams.has("api-version")) {
-    parameters["api-version"] = parsedUrl.searchParams.get("api-version")!;
+    parameters["api-version"] = sanitizePayload(
+      parsedUrl.searchParams.get("api-version"),
+      sanitizeCtx,
+      "api-version",
+    );
   }
+
+  return parameters;
+}
+
+export function buildXMsExampleFromTrace(
+  contract: OperationContract,
+  trace: ProbeTrace,
+  sanitizeCtx: SanitizeContext,
+): XMsExampleDocument {
+  const initial = trace.exchanges[0];
+  if (!initial) {
+    throw new Error(`Trace for ${contract.operationId} contains no HTTP exchanges.`);
+  }
+  const parameters = buildSanitizedRequestParameters(contract, initial, sanitizeCtx);
 
   const responses: XMsExampleDocument["responses"] = {};
   const initialCode = String(initial.response.status);
@@ -497,22 +519,7 @@ export async function generateLiveExamples(
       continue;
     }
 
-    const sanitizeCtx: SanitizeContext = {
-      subscriptionId: ledger.subscriptionId,
-      disposableRgName: ledger.disposableResourceGroup?.name,
-      armBaseUrl: ledger.armBaseUrl,
-      allowedArmOrigins: ledger.allowedArmOrigins,
-      extraSecretPropertyPaths: contract.secretProperties,
-      secretQueryParamNames: contract.parameters
-        .filter((p) => p.in === "query" && p.secretCandidate)
-        .map((p) => p.name),
-      secretPathTemplate: contract.pathTemplate,
-      secretPathSlotNames: contract.parameters
-        .filter((p) => p.in === "path" && p.secretCandidate)
-        .map((p) => p.name),
-      secretCycleRules: contract.secretCycleRules,
-      secretConstraints: contract.secretConstraints,
-    };
+    const sanitizeCtx = buildOperationSanitizeContext(ledger, contract);
 
     const exampleDoc = buildXMsExampleFromTrace(contract, trace, sanitizeCtx);
     const safeOpStem = sanitizeSafeExampleStem(contract.operationId);

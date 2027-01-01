@@ -1,5 +1,4 @@
 import * as crypto from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   analyzeBehavioralDiscrepancies,
   extractProvisioningState,
@@ -9,7 +8,10 @@ import {
   runTypeSpecMonitorResultValidation,
 } from "./analyze-behavior.ts";
 import {
+  ArmAuthError,
+  ArmWriteUncertainError,
   getArmBearerToken,
+  isReadOnlyArmMethod,
   parseRetryAfterMs,
   resolveArmRelativeOrAbsoluteUrl,
   safeDecodeUriSegment,
@@ -18,6 +20,7 @@ import {
   verifyLiveDisposableRgOwnership,
   type SafetyGuardContext,
 } from "./auth-and-http.ts";
+import { reportProgress, waitWithProgress } from "./run-monitor.ts";
 import {
   loadLedger,
   nextTraceSequence,
@@ -584,6 +587,10 @@ export async function executeOperationProbe(
       `Unknown operationId "${input.operationId}". Available operations: ${Object.keys(ledger.operations).join(", ")}`,
     );
   }
+  reportProgress({
+    phase: "probe",
+    operationId: /^[\w.-]+$/.test(contract.operationId) ? contract.operationId : "<operation>",
+  });
 
   const refreshBearerToken = (): string =>
     getArmBearerToken({
@@ -856,7 +863,7 @@ export async function executeOperationProbe(
             break;
           }
           if (waitMs > 0) {
-            await delay(waitMs);
+            await waitWithProgress(waitMs);
           }
 
           const pollExchange = await sendRawHttpExchange({
@@ -1115,6 +1122,7 @@ export async function executeOperationProbe(
 
   const pagingHint = contract.pageable ?? contract.inferredPagination;
 
+  reportProgress({ phase: "validation" });
   const { requestErrors: requestSchemaErrors, responseErrors: responseSchemaErrors } =
     await runTypeSpecLiveValidation(
       contract.typespecProjectDir,
@@ -1402,6 +1410,12 @@ export async function executeOperationProbe(
   });
 
   if (followUpException !== undefined) {
+    if (!isReadOnlyArmMethod(method)) {
+      throw new ArmWriteUncertainError(
+        "A follow-up failed after sending a write; the partial trace was saved.",
+        followUpException,
+      );
+    }
     if (followUpException instanceof Error) {
       throw followUpException;
     }
@@ -1409,6 +1423,7 @@ export async function executeOperationProbe(
       typeof followUpException === "string" ? followUpException : JSON.stringify(followUpException),
     );
   }
+  reportProgress({ phase: "probe-complete" });
   return { trace, traceFile };
 }
 
@@ -1470,6 +1485,16 @@ export async function executeProbeBatch(options: {
         input: item,
         bearerToken: options.bearerToken,
       });
+      const initial = trace.exchanges[0];
+      if (
+        initial &&
+        !isReadOnlyArmMethod(initial.request.method) &&
+        (trace.observedLro.completionStatus === "timed_out" || initial.response.status >= 500)
+      ) {
+        throw new ArmWriteUncertainError(
+          "A write returned a server error or did not reach a terminal state; the trace was saved.",
+        );
+      }
       results.push({
         operationId: trace.operationId,
         action: "probe",
@@ -1484,6 +1509,7 @@ export async function executeProbeBatch(options: {
         break;
       }
     } catch (err) {
+      if (err instanceof ArmWriteUncertainError || err instanceof ArmAuthError) throw err;
       const rawMsg = err instanceof Error ? err.message : String(err);
       let batchSanitizeCtx: SanitizeContext = {};
       try {

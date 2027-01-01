@@ -1488,6 +1488,7 @@ export async function fetchProviderLiveMetadata(options: {
 export async function discoverSpecInventory(
   options: DiscoverInventoryOptions,
 ): Promise<CoverageLedger> {
+  const startedAt = new Date().toISOString();
   let preSeededLedger: CoverageLedger | undefined;
   if (fs.existsSync(getLedgerPath(options.workDir))) {
     const existingLedger = loadLedger(options.workDir);
@@ -2024,7 +2025,7 @@ export async function discoverSpecInventory(
   const ledger: CoverageLedger = {
     schemaVersion: "2.0-typespec",
     runId: preSeededLedger?.runId ?? crypto.randomBytes(4).toString("hex"),
-    createdAt: preSeededLedger?.createdAt ?? now,
+    createdAt: preSeededLedger?.createdAt ?? startedAt,
     updatedAt: now,
     serviceName,
     providerNamespace: detectedNamespace,

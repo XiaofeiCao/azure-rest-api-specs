@@ -1,4 +1,5 @@
 import {
+  getOperationSecretPropertyPaths,
   isPathOrAncestorDeclaredSecret,
   sanitizePayload,
   sanitizeUrlSecretParameters,
@@ -22,6 +23,38 @@ import {
   type TypeSpecSourceReference,
   type WireHttpExchange,
 } from "./types.ts";
+
+function roundTripMessages(paths: string[]) {
+  const list = paths.join(", ");
+  return {
+    summary: `Writable non-secret property(ies) [${list}] sent in PUT were absent from the resource representation returned by the service.`,
+    actualWireBehavior: `Properties omitted in response: [${list}].`,
+  };
+}
+
+export function reconcileSavedRoundTrip(
+  discrepancy: BehavioralDiscrepancy,
+  contract: OperationContract,
+): BehavioralDiscrepancy[] {
+  const dropped = discrepancy.evidence?.droppedProperties;
+  if (!Array.isArray(dropped) || !dropped.every((field) => typeof field === "string")) {
+    return [discrepancy];
+  }
+  const secrets = getOperationSecretPropertyPaths(contract);
+  const paths = dropped.filter(
+    (field) => !isPathOrAncestorDeclaredSecret(field, secrets, contract.secretCycleRules),
+  );
+  if (paths.length === dropped.length) return [discrepancy];
+  return paths.length
+    ? [
+        {
+          ...discrepancy,
+          ...roundTripMessages(paths),
+          evidence: { ...discrepancy.evidence, droppedProperties: paths },
+        },
+      ]
+    : [];
+}
 
 const NOT_PUBLIC_FACING_ERROR_RE =
   /(?:subscriptionnotregisteredforfeature|featurenotregistered|not registered for feature|for 1p\b|firstpartyservicetag|notonboard|apideprecated|propertyisdeprecated|is currently not supported|is deprecated and no longer supported|no longer supported|resourceisnotsupported)/i;
@@ -406,7 +439,7 @@ export function analyzeBehavioralDiscrepancies(
             );
     discrepancies.push({
       ruleId: DISCREPANCY_RULES.SCHEMA_REQUEST_REJECTED,
-      severity: "warning",
+      severity: "blocking",
       operationId: contract.operationId,
       sourceLocation: contract.sourceLocation,
       summary: `Request payload satisfied the TypeSpec request model (0 request schema errors), but live service rejected it with HTTP 400.`,
@@ -459,7 +492,7 @@ export function analyzeBehavioralDiscrepancies(
 
     discrepancies.push({
       ruleId: DISCREPANCY_RULES.SCHEMA_RESPONSE_DRIFT,
-      severity: "warning",
+      severity: "blocking",
       operationId: contract.operationId,
       sourceLocation: contract.sourceLocation,
       ...(schemaRefs.length > 0 ? { relatedLocations: schemaRefs } : {}),
@@ -486,7 +519,7 @@ export function analyzeBehavioralDiscrepancies(
   ) {
     discrepancies.push({
       ruleId: DISCREPANCY_RULES.SCHEMA_RESPONSE_DRIFT,
-      severity: "warning",
+      severity: "blocking",
       operationId: contract.operationId,
       sourceLocation: contract.sourceLocation,
       summary: `Live HTTP ${initialStatus} response on ${contract.operationId} returned a JSON body, but TypeSpec declares no response body for ${initialStatus}.`,
@@ -635,15 +668,10 @@ export function analyzeBehavioralDiscrepancies(
     (contract.method === "PUT" || (contract.method === "GET" && priorPutBody !== undefined))
   ) {
     const droppedProperties: string[] = [];
+    const secretProperties = getOperationSecretPropertyPaths(contract);
 
     for (const propPath of contract.writableBodyProperties) {
-      if (
-        isPathOrAncestorDeclaredSecret(
-          propPath,
-          contract.secretProperties,
-          contract.secretCycleRules,
-        )
-      ) {
+      if (isPathOrAncestorDeclaredSecret(propPath, secretProperties, contract.secretCycleRules)) {
         continue;
       }
       // Only check leaf scalar/array values that were explicitly sent in the PUT request.
@@ -666,9 +694,8 @@ export function analyzeBehavioralDiscrepancies(
         ruleId: DISCREPANCY_RULES.ROUNDTRIP_MUTABILITY_DRIFT,
         severity: "warning",
         operationId: contract.operationId,
-        summary: `Writable non-secret property(ies) [${droppedProperties.join(", ")}] sent in PUT were absent from the resource representation returned by the service.`,
+        ...roundTripMessages(droppedProperties),
         specExpectation: `Writable properties without x-ms-mutability: ["create", "update"]-only/secret semantics should round-trip in GET/PUT responses.`,
-        actualWireBehavior: `Properties omitted in response: [${droppedProperties.join(", ")}].`,
         evidence: {
           droppedProperties,
         },

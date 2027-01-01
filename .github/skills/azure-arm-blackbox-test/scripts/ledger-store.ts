@@ -113,7 +113,7 @@ export function updateLedgerAtomically(
   });
 }
 
-function writeFileAtomicallySync(targetPath: string, content: string): void {
+export function writeFileAtomicallySync(targetPath: string, content: string): void {
   const parentDir = path.dirname(targetPath);
   fs.mkdirSync(parentDir, { recursive: true });
   const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
